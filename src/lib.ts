@@ -23,6 +23,7 @@ export interface Playback {
   actions?: { disallows?: Record<string, boolean> };
 }
 export interface Settings {
+  revision?: number;
   client_id: string;
   pinned: boolean;
   effect: string;

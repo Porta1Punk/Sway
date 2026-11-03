@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
-mod playlists;
 mod settings;
 mod spotify_client;
 use serde_json::{json, Value};
@@ -8,9 +7,10 @@ use spotify_client::{ApiError, Client};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    Manager, State,
+    Emitter, Manager, State,
 };
 struct Backend {
+    auth_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     client: tokio::sync::Mutex<Client>,
     settings: std::sync::Mutex<settings::Settings>,
 }
@@ -37,23 +37,52 @@ fn effects(w: &tauri::WebviewWindow, e: &str) {
         _ => {}
     }
 }
+fn apply_settings(
+    app: &tauri::AppHandle,
+    state: &Backend,
+    patch: settings::Patch,
+) -> Result<settings::Settings, String> {
+    update_settings(app, state, |old| settings::patched(old, patch))
+}
+fn update_settings<F: FnOnce(&settings::Settings) -> Result<settings::Settings, String>>(
+    app: &tauri::AppHandle,
+    state: &Backend,
+    build: F,
+) -> Result<settings::Settings, String> {
+    let mut guard = state.settings.lock().map_err(|_| "Ошибка настроек")?;
+    let next = build(&guard)?;
+    let w = app.get_webview_window("main").ok_or("Нет окна")?;
+    let effect_changed = next.effect != guard.effect;
+    settings::commit(
+        &mut guard,
+        next.clone(),
+        |pin| w.set_always_on_top(pin).map_err(|e| e.to_string()),
+        |value| settings::save(app, value),
+    )?;
+    if effect_changed {
+        effects(&w, &next.effect);
+    }
+    let _ = app.emit("settings-changed", &next);
+    Ok(next)
+}
 #[tauri::command]
 fn save_settings(
     app: tauri::AppHandle,
     state: State<Backend>,
-    mut value: settings::Settings,
-) -> Result<(), String> {
-    value.opacity = value.opacity.clamp(0.7, 1.0);
-    if !["acrylic", "mica", "plain"].contains(&value.effect.as_str()) {
-        return Err("Неизвестный эффект".into());
+    value: settings::Patch,
+) -> Result<settings::Settings, String> {
+    apply_settings(&app, &state, value)
+}
+#[tauri::command]
+fn cancel_login(state: State<Backend>) -> Result<(), String> {
+    if let Some(tx) = state
+        .auth_cancel
+        .lock()
+        .map_err(|_| "Ошибка авторизации")?
+        .as_ref()
+    {
+        let _ = tx.send(true);
     }
-    settings::save(&app, &value)?;
-    if let Some(w) = app.get_webview_window("main") {
-        w.set_always_on_top(value.pinned)
-            .map_err(|e| e.to_string())?;
-        effects(&w, &value.effect);
-    }
-    *state.settings.lock().map_err(|_| "Ошибка настроек")? = value;
     Ok(())
 }
 #[tauri::command]
@@ -65,30 +94,81 @@ async fn login(
     if client_id.len() != 32 || !client_id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err("Client ID должен содержать 32 шестнадцатеричных символа".into());
     }
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    {
+        let mut pending = state.auth_cancel.lock().map_err(|_| "Ошибка авторизации")?;
+        if pending.is_some() {
+            return Err("Вход уже выполняется".into());
+        }
+        *pending = Some(tx);
+    }
     let mut c = state.client.lock().await;
-    let token = auth::authorize(&client_id).await?;
-    spotify_client::entry()?
-        .set_password(&token)
-        .map_err(|_| "Не удалось сохранить токен в Windows")?;
-    let mut s = lock_settings(&state)?;
-    s.client_id = client_id;
-    settings::save(&app, &s)?;
-    *state.settings.lock().map_err(|_| "Ошибка настроек")? = s;
-    c.access.clear();
-    Ok(())
+    let result = auth::authorize(&client_id, rx, |token| {
+        let mut guard = state.settings.lock().map_err(|_| "Ошибка настроек")?;
+        let mut next = guard.clone();
+        next.client_id = client_id.clone();
+        next.revision = next.revision.saturating_add(1);
+        let entry = spotify_client::entry()?;
+        let previous = match entry.get_password() {
+            Ok(v) => Some(v),
+            Err(keyring::Error::NoEntry) => None,
+            Err(_) => return Err("Не удалось прочитать credential".into()),
+        };
+        entry
+            .set_password(token)
+            .map_err(|_| "Не удалось сохранить токен в Windows")?;
+        if let Err(e) = settings::save(&app, &next) {
+            match previous {
+                Some(old) => {
+                    entry
+                        .set_password(&old)
+                        .map_err(|_| "Ошибка восстановления credential")?;
+                }
+                None => {
+                    entry
+                        .delete_credential()
+                        .map_err(|_| "Ошибка очистки credential")?;
+                }
+            }
+            return Err(e);
+        }
+        *guard = next.clone();
+        c.clear_session();
+        let _ = app.emit("settings-changed", &next);
+        Ok(())
+    })
+    .await;
+    *state.auth_cancel.lock().map_err(|_| "Ошибка авторизации")? = None;
+    result
 }
 #[tauri::command]
 async fn disconnect(app: tauri::AppHandle, state: State<'_, Backend>) -> Result<(), String> {
     let mut c = state.client.lock().await;
-    match spotify_client::entry()?.delete_credential() {
+    let mut guard = state.settings.lock().map_err(|_| "Ошибка настроек")?;
+    let entry = spotify_client::entry()?;
+    let previous = match entry.get_password() {
+        Ok(v) => Some(v),
+        Err(keyring::Error::NoEntry) => None,
+        Err(_) => return Err("Не удалось прочитать credential".into()),
+    };
+    match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(_) => return Err("Не удалось удалить токен".into()),
     };
-    c.access.clear();
-    let mut s = lock_settings(&state)?;
+    let mut s = guard.clone();
     s.client_id.clear();
-    settings::save(&app, &s)?;
-    *state.settings.lock().map_err(|_| "Ошибка настроек")? = s;
+    s.revision = s.revision.saturating_add(1);
+    if let Err(e) = settings::save(&app, &s) {
+        if let Some(old) = previous {
+            entry
+                .set_password(&old)
+                .map_err(|_| "Не удалось восстановить credential")?;
+        }
+        return Err(e);
+    }
+    c.clear_session();
+    *guard = s.clone();
+    let _ = app.emit("settings-changed", &s);
     Ok(())
 }
 #[tauri::command]
@@ -97,7 +177,6 @@ async fn spotify(
     action: String,
     arg: Option<Value>,
 ) -> Result<Value, ApiError> {
-    let id = lock_settings(&state)?.client_id;
     let a = arg.unwrap_or(Value::Null);
     if action == "playlist_items" {
         let playlist_id = a["id"].as_str().unwrap_or("");
@@ -105,21 +184,8 @@ async fn spotify(
             return Err(ApiError::new("input", "Некорректный playlist ID"));
         }
         let mut client = state.client.lock().await;
-        let metadata = client
-            .request(
-                &id,
-                reqwest::Method::GET,
-                &format!("/playlists/{playlist_id}"),
-                None,
-            )
-            .await?;
-        if !playlists::can_read(&metadata) {
-            return Err(ApiError::new(
-                "forbidden",
-                "Содержимое этого плейлиста недоступно через API. Откройте его в Spotify.",
-            ));
-        }
-        let offset = a["offset"].as_u64().unwrap_or(0).min(10000);
+        let id = lock_settings(&state)?.client_id;
+        let offset = a["offset"].as_u64().unwrap_or(0);
         return client
             .request(
                 &id,
@@ -140,7 +206,7 @@ async fn spotify(
             "GET",
             format!(
                 "/me/playlists?limit=20&offset={}",
-                a["offset"].as_u64().unwrap_or(0).min(10000)
+                a["offset"].as_u64().unwrap_or(0)
             ),
             None,
         ),
@@ -202,10 +268,12 @@ async fn spotify(
         }
         _ => return Err(ApiError::new("input", "Неизвестная команда")),
     };
-    state
-        .client
-        .lock()
-        .await
+    let mut client = state.client.lock().await;
+    let id = lock_settings(&state)?.client_id;
+    if id.is_empty() {
+        return Err(ApiError::new("auth", "Подключите Spotify"));
+    }
+    client
         .request(
             &id,
             reqwest::Method::from_bytes(method.as_bytes())
@@ -247,6 +315,7 @@ fn main() {
             app.manage(Backend {
                 client: tokio::sync::Mutex::new(Client::default()),
                 settings: std::sync::Mutex::new(s),
+                auth_cancel: std::sync::Mutex::new(None),
             });
             let show = MenuItem::with_id(app, "show", "Показать / скрыть", true, None::<&str>)?;
             let pin = MenuItem::with_id(
@@ -287,11 +356,18 @@ fn main() {
                             }
                             "pin" => {
                                 let state = app.state::<Backend>();
-                                if let Ok(mut s) = state.settings.lock() {
-                                    s.pinned = !s.pinned;
-                                    let _ = w.set_always_on_top(s.pinned);
-                                    let _ = settings::save(app, &s);
-                                };
+                                let result = update_settings(app, &state, |s| {
+                                    settings::patched(
+                                        s,
+                                        settings::Patch {
+                                            pinned: Some(!s.pinned),
+                                            ..Default::default()
+                                        },
+                                    )
+                                });
+                                if let Err(e) = result {
+                                    let _ = app.emit("settings-error", e);
+                                }
                             }
                             "exit" => app.exit(0),
                             _ => {}
@@ -311,6 +387,7 @@ fn main() {
             get_settings,
             save_settings,
             login,
+            cancel_login,
             disconnect,
             spotify,
             open_link

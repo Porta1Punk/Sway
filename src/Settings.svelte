@@ -1,17 +1,33 @@
 <script lang="ts">
   import type { Settings } from "./lib";
   export let value: Settings;
-  export let save: () => void;
+  export let save: (patch: Partial<Settings>) => void | Promise<void>;
+  export let busy = false;
+  $: draft = { ...value };
+  async function persist(patch: Partial<Settings>) {
+    try {
+      await save(patch);
+    } finally {
+      draft = { ...value };
+    }
+  }
   export let disconnect: () => void;
 </script>
 
 <section class="settings">
   <h2>Под вас</h2>
   <label
-    ><input type="checkbox" bind:checked={value.pinned} onchange={save} /> Поверх
-    всех окон</label
+    ><input
+      type="checkbox"
+      bind:checked={draft.pinned}
+      disabled={busy}
+      onchange={() => persist({ pinned: draft.pinned })}
+    /> Поверх всех окон</label
   ><label
-    >Эффект стекла <select bind:value={value.effect} onchange={save}
+    >Эффект стекла <select
+      bind:value={draft.effect}
+      disabled={busy}
+      onchange={() => persist({ effect: draft.effect })}
       ><option value="acrylic">Acrylic</option><option value="mica">Mica</option
       ><option value="plain">Полупрозрачный фон</option></select
     ></label
@@ -22,16 +38,23 @@
       min="0.7"
       max="1"
       step="0.01"
-      bind:value={value.opacity}
-      onchange={save}
+      bind:value={draft.opacity}
+      disabled={busy}
+      onchange={() => persist({ opacity: +draft.opacity })}
     /></label
   ><label
-    ><input type="checkbox" bind:checked={value.start_hidden} onchange={save} /> Запускать
-    скрытым в tray</label
+    ><input
+      type="checkbox"
+      bind:checked={draft.start_hidden}
+      disabled={busy}
+      onchange={() => persist({ start_hidden: draft.start_hidden })}
+    /> Запускать скрытым в tray</label
   >
   <p class="hint">
     Закрытие скрывает окно в tray. Для завершения выберите «Выход» в меню tray.
     Размытие зависит от Windows; обычный фон его не создаёт.
   </p>
-  <button class="danger" onclick={disconnect}>Отключить аккаунт</button>
+  <button class="danger" disabled={busy} onclick={disconnect}
+    >Отключить аккаунт</button
+  >
 </section>

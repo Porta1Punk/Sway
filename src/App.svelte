@@ -1,8 +1,10 @@
-﻿<script lang="ts">
+<script lang="ts">
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { LogicalSize } from "@tauri-apps/api/dpi";
+  import { CommandQueue, Tickets } from "./requests";
   import Onboarding from "./Onboarding.svelte";
   import MiniPlayer from "./MiniPlayer.svelte";
   import QueuePanel from "./QueuePanel.svelte";
@@ -16,6 +18,7 @@
     type Playlist,
   } from "./lib";
   import { demoPlayback } from "./demo";
+
   let demo = new URLSearchParams(location.search).get("demo") === "1";
   let settings: Settings = {
     client_id: "",
@@ -26,79 +29,182 @@
   };
   let p: Playback | null = demo ? structuredClone(demoPlayback) : null;
   let expanded = localStorage.getItem("sway-expanded") !== "false";
-  let tab = "queue";
-  let busy = false;
-  let error = "";
-  let ready = false;
-  let received = performance.now();
-  let now = received;
-  let items: Item[] = [];
-  let playlists: Playlist[] = [];
-  let more = false;
-  let retryAt = 0;
-  let lastPoll = 0;
-  let volume = 45;
+  let tab = "queue",
+    error = "",
+    ready = false,
+    authBusy = false,
+    commandCount = 0,
+    saveCount = 0;
+  let errors: Record<string, string> = {};
+  $: error = Object.values(errors).filter(Boolean).join(" · ");
+  $: saving = saveCount > 0;
+  function clearError(key: string) {
+    errors = { ...errors, [key]: "" };
+  }
+  let loading: Record<string, boolean> = {};
+  let received = performance.now(),
+    now = received,
+    lastPoll = 0,
+    lastQueue = 0,
+    retryAt = 0;
+  let items: Item[] = [],
+    contentItems: Item[] = [],
+    playlists: Playlist[] = [];
+  let more = false,
+    contentMore = false,
+    contentOffset = 0,
+    selectedPlaylist = "",
+    volume = 45;
+  let alive = true,
+    refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let stale = false;
+  const tickets = new Tickets(),
+    commands = new CommandQueue(),
+    settingsQueue = new CommandQueue();
   $: connected = demo || !!settings.client_id;
   $: position = progress(p, received, now);
-  async function run<T>(f: () => Promise<T>): Promise<T | undefined> {
-    if (busy) return;
-    busy = true;
-    error = "";
+  $: cooldown = Math.max(0, Math.ceil((retryAt - now) / 1000));
+  $: busy = authBusy || commandCount > 0 || cooldown > 0;
+  function report(e: unknown, key = "local") {
+    const err = e as { message?: string; retry_after?: number };
+    errors = { ...errors, [key]: err.message ?? String(e) };
+    if (err.retry_after) {
+      retryAt = performance.now() + err.retry_after * 1000;
+      now = performance.now();
+    }
+  }
+  async function attempt<T>(work: () => Promise<T>): Promise<T | undefined> {
     try {
-      return await f();
+      return await work();
     } catch (e) {
-      const err = e as { message?: string; retry_after?: number };
-      error = err.message ?? String(e);
-      if (err.retry_after) retryAt = performance.now() + err.retry_after * 1000;
+      if (alive) report(e);
+      return undefined;
+    }
+  }
+  async function read<T>(
+    key: string,
+    work: () => Promise<T>,
+    commit: (v: T) => void,
+  ) {
+    if (performance.now() < retryAt) return;
+    const current = tickets.begin(key);
+    loading = { ...loading, [key]: true };
+    try {
+      const value = await work();
+      if (alive && current()) {
+        commit(value);
+        clearError(key);
+        if (performance.now() >= retryAt) clearError("rate");
+      }
+    } catch (e) {
+      if (alive && current()) {
+        if (key === "playback") {
+          stale = true;
+          if (p) {
+            p = { ...p, progress_ms: position, is_playing: false };
+            received = performance.now();
+          }
+        }
+        report(e, key);
+      } else if (alive && (e as { retry_after?: number }).retry_after) {
+        report(e, "rate");
+      }
     } finally {
-      busy = false;
+      if (current()) loading = { ...loading, [key]: false };
     }
   }
   async function open(url: string) {
-    if (isTauri()) await run(() => invoke("open_link", { url }));
+    if (isTauri()) await attempt(() => invoke("open_link", { url }));
     else if (url.startsWith("https://")) window.open(url, "_blank", "noopener");
   }
   async function resize() {
     if (isTauri())
-      await getCurrentWindow().setSize(
-        new LogicalSize(
-          expanded || !connected ? 420 : 378,
-          expanded || !connected ? 500 : 132,
+      await attempt(() =>
+        getCurrentWindow().setSize(
+          new LogicalSize(
+            expanded || !connected ? 420 : 378,
+            expanded || !connected ? 500 : 132,
+          ),
         ),
       );
   }
   async function poll() {
-    if (demo || !connected || performance.now() < retryAt) return;
+    if (demo || !connected || loading.playback || commandCount) return;
     lastPoll = performance.now();
-    await run(async () => {
-      p = await invoke<Playback | null>("spotify", { action: "playback" });
-      received = performance.now();
-      if (p?.device) volume = p.device.volume_percent;
-      lastPoll = received;
-    });
+    await read(
+      "playback",
+      () => invoke<Playback | null>("spotify", { action: "playback" }),
+      (value) => {
+        p = value;
+        received = performance.now();
+        stale = false;
+        if (p?.device) volume = p.device.volume_percent;
+      },
+    );
   }
   async function loadQueue() {
     if (demo) {
       items = p?.item ? [p.item] : [];
       return;
     }
-    await run(async () => {
-      const q = await invoke<{ queue: Item[] }>("spotify", { action: "queue" });
-      items = q?.queue ?? [];
-    });
+    lastQueue = performance.now();
+    await read(
+      "queue",
+      () => invoke<{ queue: Item[] } | null>("spotify", { action: "queue" }),
+      (q) => {
+        items = q?.queue ?? [];
+      },
+    );
   }
   async function loadPlaylists() {
-    if (demo) return;
-    await run(async () => {
-      const page = await invoke<{ items: Playlist[]; next: string | null }>(
-        "spotify",
-        { action: "playlists", arg: { offset: playlists.length } },
-      );
-      playlists = [...playlists, ...page.items];
-      more = !!page.next;
-    });
+    if (demo || loading.playlists) return;
+    await read(
+      "playlists",
+      () =>
+        invoke<{ items: Playlist[]; next: string | null } | null>("spotify", {
+          action: "playlists",
+          arg: { offset: playlists.length },
+        }),
+      (page) => {
+        if (page) {
+          playlists = [...playlists, ...page.items];
+          more = !!page.next;
+        } else more = false;
+      },
+    );
   }
-  async function command(action: string, arg?: unknown) {
+  async function loadContents(id = selectedPlaylist, append = true) {
+    if (demo || loading.contents) return;
+    if (!append) {
+      selectedPlaylist = id;
+      contentItems = [];
+      contentOffset = 0;
+      contentMore = false;
+      tab = "contents";
+    }
+    const offset = contentOffset;
+    await read(
+      "contents",
+      () =>
+        invoke<{
+          items: { item?: Item; track?: Item }[];
+          next: string | null;
+        } | null>("spotify", { action: "playlist_items", arg: { id, offset } }),
+      (page) => {
+        if (page) {
+          contentItems = [
+            ...contentItems,
+            ...page.items
+              .map((x) => x.item ?? x.track)
+              .filter((x): x is Item => !!x),
+          ];
+          contentOffset = offset + page.items.length;
+          contentMore = !!page.next && page.items.length > 0;
+        } else contentMore = false;
+      },
+    );
+  }
+  async function command(action: string, arg?: unknown): Promise<boolean> {
     if (demo) {
       if (p) {
         p.progress_ms = position;
@@ -111,52 +217,151 @@
           p.repeat_state = (arg as { value: string }).value;
         p = { ...p };
       }
+      return true;
+    }
+    commandCount++;
+    tickets.invalidate("playback");
+    loading = { ...loading, playback: false };
+    try {
+      await commands.enqueue(async () => {
+        if (!alive || !connected) throw new Error("Аккаунт отключён");
+        await invoke("spotify", { action, arg });
+      });
+      clearError("command");
+      return true;
+    } catch (e) {
+      report(e, "command");
+      return false;
+    } finally {
+      commandCount--;
+      if (!commandCount && alive) {
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => {
+          void poll();
+        }, 800);
+      }
+    }
+  }
+  function acceptSettings(value: Settings) {
+    if ((value.revision ?? 0) >= (settings.revision ?? 0)) settings = value;
+  }
+  async function save(patch: Partial<Settings>) {
+    if (demo) {
+      settings = { ...settings, ...patch };
       return;
     }
-    await run(() => invoke("spotify", { action, arg }));
-    if (!error) {
-      await new Promise((r) => setTimeout(r, 600));
-      await poll();
+    saveCount++;
+    try {
+      await settingsQueue.enqueue(async () => {
+        acceptSettings(
+          await invoke<Settings>("save_settings", { value: patch }),
+        );
+      });
+      clearError("settings");
+    } catch (e) {
+      report(e, "settings");
+    } finally {
+      saveCount--;
     }
   }
-  async function save() {
-    await run(() => invoke("save_settings", { value: settings }));
+  async function connect(id: string) {
+    if (authBusy) return;
+    authBusy = true;
+    errors = {};
+    try {
+      await invoke("login", { clientId: id });
+      acceptSettings(await invoke("get_settings"));
+      await poll();
+    } catch (e) {
+      report(e);
+    } finally {
+      authBusy = false;
+    }
+  }
+  async function disconnect() {
+    if (authBusy) return;
+    authBusy = true;
+    try {
+      await commands.enqueue(async () => {
+        if (!demo) await invoke("disconnect");
+      });
+      tickets.reset();
+      loading = {};
+      demo = false;
+      settings = { ...settings, client_id: "" };
+      p = null;
+      items = [];
+      contentItems = [];
+      playlists = [];
+      selectedPlaylist = "";
+      retryAt = 0;
+      errors = {};
+      await resize();
+    } catch (e) {
+      report(e);
+    } finally {
+      authBusy = false;
+    }
   }
   async function switchTab(t: string) {
+    tickets.invalidate("contents");
+    loading = { ...loading, contents: false };
     tab = t;
-    if (t === "queue") await loadQueue();
+    if (t === "queue" && !loading.queue) await loadQueue();
     if (t === "playlists" && !playlists.length) await loadPlaylists();
   }
   onMount(() => {
-    let disposed = false;
+    alive = true;
+    const unlisten: UnlistenFn[] = [];
     void (async () => {
       if (isTauri()) {
-        await run(async () => {
-          settings = await invoke("get_settings");
-        });
+        for (const [event, handler] of [
+          [
+            "settings-changed",
+            (v: Settings) => {
+              if (!demo) acceptSettings(v);
+            },
+          ],
+          ["settings-error", (v: string) => report(v)],
+        ] as const) {
+          const off = await listen(event, (e) => {
+            if (alive) (handler as (v: unknown) => void)(e.payload);
+          });
+          if (alive) unlisten.push(off);
+          else off();
+        }
+        const value = await attempt(() => invoke<Settings>("get_settings"));
+        if (value && alive) acceptSettings(value);
       }
+      if (!alive) return;
       ready = true;
       await resize();
-      if (!disposed) {
-        await poll();
-        if (connected && expanded && tab === "queue" && !error)
-          await loadQueue();
-      }
-    })();
+      await poll();
+      if (alive && connected && expanded && tab === "queue" && !error)
+        await loadQueue();
+    })().catch((e) => report(e));
     const timer = setInterval(async () => {
       now = performance.now();
-      if (!connected || demo || busy) return;
+      if (!connected || demo || authBusy || commandCount || cooldown) return;
       const visible = isTauri()
         ? await getCurrentWindow().isVisible()
         : !document.hidden;
-      if (visible && now - lastPoll >= 12000) {
-        await poll();
-        if (expanded && tab === "queue" && !error) await loadQueue();
-      }
+      if (!alive || !visible) return;
+      if (now - lastPoll >= 12000) await poll();
+      if (
+        expanded &&
+        tab === "queue" &&
+        !loading.queue &&
+        now - lastQueue >= 30000
+      )
+        await loadQueue();
     }, 500);
     return () => {
-      disposed = true;
+      alive = false;
+      tickets.reset();
       clearInterval(timer);
+      clearTimeout(refreshTimer);
+      unlisten.forEach((off) => off());
     };
   });
 </script>
@@ -178,9 +383,9 @@
       <button
         class:active={settings.pinned}
         title="Поверх всех окон"
+        disabled={saving || authBusy}
         onclick={async () => {
-          settings.pinned = !settings.pinned;
-          if (!demo) await save();
+          await save({ pinned: !settings.pinned });
         }}>♧</button
       ><button
         title={expanded ? "Свернуть до мини" : "Развернуть"}
@@ -198,16 +403,13 @@
       >
     </nav>
   </header>
-  {#if error}<div class="error" role="alert">{error}</div>{/if}
+  {#if error}<div class="error" role="alert">
+      {error}{cooldown ? ` · Повтор через ${cooldown} с` : ""}
+    </div>{/if}
   {#if ready && !connected}<Onboarding
-      {busy}
-      connect={async (id) => {
-        await run(() => invoke("login", { clientId: id }));
-        if (!error) {
-          settings = await invoke("get_settings");
-          await poll();
-        }
-      }}
+      busy={authBusy}
+      {connect}
+      cancel={() => attempt(() => invoke("cancel_login"))}
       demo={async () => {
         demo = true;
         p = structuredClone(demoPlayback);
@@ -263,64 +465,44 @@
           onclick={() => switchTab("playlists")}>Плейлисты</button
         ><button
           class:active={tab === "settings"}
-          onclick={() => (tab = "settings")}
+          onclick={() => switchTab("settings")}
           aria-label="Настройки">⚙</button
         >
       </div>
       <div class="content">
         {#if tab === "queue"}<QueuePanel
             {items}
-            {busy}
+            busy={!!loading.queue || busy}
             refresh={loadQueue}
             add={async (uri) => {
-              await command("enqueue", { uri });
-              if (error) throw new Error(error);
+              if (!(await command("enqueue", { uri }))) throw new Error(error);
               await loadQueue();
             }}
             {open}
           />{:else if tab === "playlists"}<PlaylistPanel
             items={playlists}
-            inspect={async (id) => {
-              await run(async () => {
-                const page = await invoke<{
-                  items: { item?: Item; track?: Item }[];
-                }>("spotify", { action: "playlist_items", arg: { id } });
-                items = page.items
-                  .map((x) => x.item ?? x.track)
-                  .filter((x): x is Item => !!x);
-                tab = "contents";
-              });
-            }}
-            {busy}
+            inspect={(id) => loadContents(id, false)}
+            busy={!!loading.playlists || busy}
             {more}
             load={loadPlaylists}
             play={(uri) => command("playlist_play", { uri })}
             {open}
           />{:else if tab === "contents"}<QueuePanel
             readonly
-            {items}
-            {busy}
-            refresh={() => switchTab("playlists")}
+            items={contentItems}
+            busy={!!loading.contents}
+            more={contentMore}
+            loadMore={() => loadContents()}
+            refresh={() => loadContents(selectedPlaylist, false)}
             add={async () => {
               throw new Error("Откройте вкладку Очередь");
             }}
             {open}
           />{:else}<SettingsPanel
-            bind:value={settings}
-            save={() => {
-              if (!demo) void save();
-            }}
-            disconnect={async () => {
-              if (!demo) await run(() => invoke("disconnect"));
-              if (!error) {
-                demo = false;
-                settings.client_id = "";
-                p = null;
-                items = [];
-                playlists = [];
-                await resize();
-              }
-            }}
+            value={settings}
+            {save}
+            busy={saving || authBusy}
+            {disconnect}
           />{/if}
       </div>
       <footer>
@@ -329,7 +511,9 @@
             ? "Соединение…"
             : demo
               ? "Demo Mode · вымышленные данные"
-              : (p?.device?.name ?? "Нет активного устройства")}</span
+              : stale
+                ? "Нет связи · последние данные"
+                : (p?.device?.name ?? "Нет активного устройства")}</span
         ><button
           class="link"
           onclick={() =>

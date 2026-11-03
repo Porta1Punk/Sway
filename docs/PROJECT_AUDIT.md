@@ -1,155 +1,94 @@
-# Sway 0.1.0 — пакет для независимого технического аудита
+# Sway 0.1.1 — состояние после стабилизации
 
-Подготовлено 4 ноября 2026. Это описание состояния исходников, а не подтверждение готовности к стабильному использованию. Задача следующего агента — проверить выводы по коду, найти ошибки и предложить приоритеты. Разработка 0.1.1 в рамках подготовки не начиналась. Источник требований: `prompts/sway_codex_mvp_windows11.md`. Фактические проверки: `VALIDATION.md`.
+Обновлено 4 ноября 2026 для независимого технического аудита. База — Sway 0.1.0 (`07910a5`); приоритеты стабилизации взяты из пользовательского задания и предыдущего документа аудита в Git. Отдельный внешний отчёт в workspace не найден. Этот документ описывает код и границы доказательств, а не заявляет успешный Spotify E2E. Результаты команд: [VALIDATION](../VALIDATION.md).
 
-## 1. Архитектура и дерево проекта
+## 1. Архитектура и структура
 
-Однопроцессное desktop-приложение Tauri с WebView2 и Rust backend. Svelte работает внутри нативного окна; сервер Vite нужен только в разработке. Звук воспроизводит отдельный Spotify Connect клиент. Стороннего backend, базы аудио, Windows Media Session и собственного проигрывателя нет.
+Архитектура сохранена: Tauri 2/Rust backend + Svelte/TypeScript внутри WebView2. Воспроизведением занимается отдельный Spotify Connect клиент; собственного аудиоплеера, Windows Media Session fallback и удалённого backend нет. Vite обслуживает только разработку.
 
 ```text
-src/
-  App.svelte               состояние, IPC, polling, вкладки, Demo Mode
-  MiniPlayer.svelte        метаданные, transport, seek
-  QueuePanel.svelte        очередь / read-only содержимое playlist
-  PlaylistPanel.svelte     поиск, страницы, запуск, запрос содержимого
-  Settings.svelte          настройки окна и отключение аккаунта
-  Onboarding.svelte        мастер Client ID и OAuth
-  lib.ts                   TS-интерфейсы и функции прогресса
-  demo.ts                  единственный вымышленный playback fixture
-  *.test.ts                unit/component/App tests
-  main.ts, style.css       точка входа и оформление
-src-tauri/
-  src/main.rs              command-router, Backend, setup, tray, окно
-  src/auth.rs              PKCE и loopback callback
-  src/spotify_client.rs    refresh, HTTP, ошибки, cooldown, URI parser
-  src/playlists.rs         эвристика доступности содержимого
-  src/settings.rs          публичные настройки в app_config_dir
-  capabilities/main.json  разрешения WebView
-  icons/icon.ico           исходный ресурс Windows, не результат сборки
-  Cargo.toml, Cargo.lock   manifest и точные Rust зависимости
-  tauri.conf.json          окно, CSP, dev/build, NSIS
-docs/PROJECT_AUDIT.md      настоящий документ
-README.md, VALIDATION.md   использование и доказательства проверок
-package*.json              npm manifest и lockfile
-vite.config.ts            dev port 1420, Svelte plugin
-vitest.config.ts           jsdom, browser condition, setup cleanup
+src/App.svelte                orchestration, независимые reads, commands, events
+src/requests.ts               CommandQueue, Tickets
+src/MiniPlayer.svelte         transport, metadata, локальный seek draft
+src/QueuePanel.svelte         queue и read-only playlist items, load more
+src/PlaylistPanel.svelte      список/поиск/play/inspect playlists
+src/Settings.svelte           локальный draft и patch save
+src/Onboarding.svelte         Client ID, login, cancel
+src/lib.ts, demo.ts           DTO, clock helpers, изолированный demo fixture
+src/*.test.ts                UI/TS tests, mocked Tauri boundary
+src-tauri/src/main.rs         IPC router, window, tray, settings transaction
+src-tauri/src/auth.rs         PKCE, HTTP callback, deadline/cancel/completion
+src-tauri/src/spotify_client.rs        HTTP, refresh, TokenStore, rate handling
+src-tauri/src/spotify_client_tests.rs  loopback HTTP integration tests
+src-tauri/src/settings.rs     validated patches, atomic write, rollback helper
 ```
 
-Сборки, screenshots, `node_modules`, `target`, `dist`, generated schemas и локальные credentials исключены из Git. В исходном каталоге до подготовки `.git` не было: проверяемая история начинается с импортного коммита. Старой истории с секретами здесь нет.
+Модуль `playlists.rs` с прежней эвристикой удалён. Раздельные playback/queue-модули не вводились: маленький command-router остаётся в main.rs. Конфигурации: tauri.conf.json, capabilities/main.json, Cargo.toml/lock, package.json/lock, vite/vitest/svelte configs. Иконка — исходный Windows resource. Generated schemas, dependencies, screenshots и build outputs не публикуются.
 
-## 2. Стек и зафиксированные версии
+## 2. Версии и воспроизведение
 
-Проверочная среда: Windows x64, Node 22.22.0, npm 11.13.0, rustc/cargo 1.99.1, MSVC toolchain. Версия продукта 0.1.0 во frontend, Cargo и Tauri config.
+Продукт 0.1.1 в npm, Cargo и Tauri. Проверочная среда: Windows x64, Node 22.22.0, npm 11.13.0, Rust/Cargo 1.99.1 MSVC. Основные зафиксированные версии сохранены: Svelte 5.57.3, TypeScript 5.8.3, Vite 6.4.5, Svelte plugin 5.1.1, Tauri JS/CLI 2.12.4, Rust Tauri 2.12.5, window-state 2.5.0, reqwest 0.12.28, Tokio 1.54.1, keyring 3.6.3, Vitest 5.1.0, jsdom 29.1.1. Добавлены tempfile 3.27.0 и httpdate 1.0.3; Tokio macros включены для production select и async tests.
 
-| Основная зависимость | Версия из установленного дерева / lockfile |
-| --- | --- |
-| Svelte | 5.57.3 (legacy reactive syntax) |
-| TypeScript | 5.8.3 |
-| Vite / Svelte Vite plugin | 6.4.5 / 5.1.1 |
-| Tauri JS API / CLI | 2.12.4 / 2.12.4 |
-| Tauri Rust / tauri-build | 2.12.5 / 2.7.4 |
-| window-state plugin | 2.5.0 |
-| reqwest / tokio | 0.12.28 / 1.54.1 |
-| keyring | 3.6.3, feature windows-native |
-| window-vibrancy | 0.6.0 явно; Tauri также тянет 0.8.1 |
-| rand / sha2 / base64 | 0.8.8 / 0.10.9 / 0.22.1 |
-| Vitest / jsdom | 5.1.0 / 29.1.1 |
-| Testing Library Svelte / jest-dom | 5.4.2 / 7.0.1 |
+Используйте `npm ci` и Cargo `--locked`. Две версии window-vibrancy (прямая 0.6.0 и транзитивная 0.8.1) остались. npm production audit чист; полный audit возвращает три low dev-предупреждения. Комплексный supply-chain/license audit Rust не выполнен.
 
-Manifest использует диапазоны; для воспроизведения используйте `npm ci` и Cargo `--locked`. Два варианта window-vibrancy — технический долг, не доказанная ошибка. Аудит совместимости и лицензий транзитивных библиотек не выполнен. npm audit production и полный npm audit рассмотрены отдельно в VALIDATION.
+## 3. Конкурентные операции UI
 
-## 3. Компоненты и контракты
+Единый `run()` и silently dropped операции удалены. `loading` содержит отдельные playback/queue/playlists/contents; `authBusy`, commandCount и saveCount относятся к критическим операциям. CommandQueue выполняет принятые команды последовательно и не блокирует очередь после rejection. Settings имеют отдельную очередь. Недоступные controls явно disabled; фоновые чтения не блокируют transport.
 
-`Backend` содержит `tokio::sync::Mutex<Client>` и `std::sync::Mutex<Settings>`. HTTP и refresh сериализуются одним mutex; чтение настроек короткое. IPC-команды: `get_settings`, `save_settings`, `login`, `disconnect`, `spotify`, `open_link`.
+Tickets дают каждому read номер и epoch сессии. Новый запрос того же ресурса, навигация из contents, command-before-playback, disconnect и unmount делают старый ответ неактуальным. Queue и contentItems разделены. Ответ contents не переключает текущую вкладку. Каталоги playlists можно кэшировать после ухода со вкладки; это не навигация. Unlisten и timers очищаются при unmount. Сетевые запросы не отменяются физически: устаревшие результаты игнорируются.
 
-`spotify(action,arg)` разрешает ограниченный набор действий и строит URL сам. UI не задаёт произвольный host/path. Ошибки сериализуются как `ApiError { kind, message, retry_after }`; OAuth и локальные команды возвращают строки. Ответы API передаются как `serde_json::Value`: TS generics в `invoke` не выполняют runtime validation. Общая типизация DTO существует только на стороне TS, сквозного проверяемого Rust/TS-контракта нет.
+Ошибки разделены по операциям; успешный poll не стирает ошибку сохранения. При ошибке playback UI помечает последние данные устаревшими и замораживает progress. Playback период ~12 секунд только при видимом окне; очередь ~30 секунд на своей вкладке, по открытию/вручную. Команды объединяют последующий refresh через 800 мс после завершения очереди. Таймер UI обновляет часы без HTTP на каждом тике.
 
-`App` владеет playback, queue, playlists, settings, busy, error и таймерами. Глобальный `run()` перехватывает ошибки; при busy новая операция просто пропускается. Это компромисс, а не очередь команд. `MiniPlayer` хранит локальный draft seek, `QueuePanel` принимает callback добавления, `PlaylistPanel` фильтрует загруженный список. Отдельных ExpandedPlayer и PlaybackControls нет: их роль выполняют App и MiniPlayer.
+## 4. IPC и контракты
 
-## 4. OAuth, хранение и refresh
+Backend содержит async Mutex<Client>, Mutex<Settings> и отдельный канал отмены OAuth. Вызовы: get_settings, save_settings, login, cancel_login, disconnect, spotify, open_link. HTTP сериализован Client mutex: refresh не конкурирует с обычным запросом. ID аккаунта читается после получения Client lock, чтобы запрос после disconnect не использовал прежний ID.
 
-1. UI передаёт публичный Client ID из мастера; Rust требует 32 hex-символа.
-2. `auth::authorize` сначала bind на `127.0.0.1:43879`, затем генерирует 32 случайных байта для verifier и state через rand, кодирует URL-safe base64 без padding. Challenge — SHA256 verifier, PKCE S256.
-3. Системный браузер открывает accounts.spotify.com/authorize. Redirect фиксирован: `http://127.0.0.1:43879/callback`. Secret не используется. Запрашиваются только playback и чтение плейлистов.
-4. Callback ждёт до 180 секунд; одно TCP-чтение ограничено 8192 байтами и 5 секундами. Проверяются путь, state, отсутствие error и наличие code.
-5. Rust обменивает code на token с timeout 20 секунд. Из первоначального ответа сохраняется только refresh token. Полученный access token не используется; первый API-вызов сразу делает refresh.
-6. Refresh token хранится в Windows Credential Manager через `keyring`, service `Sway`, user `spotify-refresh`. Access token существует в памяти Rust. Срок обновления — expires_in минус 60 секунд, по монотонному Instant. При ротации новый refresh сохраняется; отсутствие нового сохраняет старый.
-7. 401 допускает один refresh и повтор API. 400 token endpoint интерпретируется как необходимость нового входа. Disconnect удаляет credential, access и client_id, UI очищает отображаемые данные.
+API host и path формируются Rust-router по allowlist action. Rust возвращает ApiError(kind,message,retry_after); локальные команды — строки ошибок. Ответы Spotify остаются serde_json::Value, но базовые playback/queue/page/item shapes проверяются до передачи в UI. Это минимальная структурная валидация, не полная схема всех полей Spotify. TS types не генерируются из Rust, полный сквозной типизированный контракт остаётся долгом.
 
-Проверить независимо: сообщения callback сообщают об успехе **до** обмена code и сохранения credential; ручной HTTP parser читает поток один раз и не проверяет метод/Host; чужой callback с неверным state прекращает текущий flow. Нет кнопки отмены. OAuth удерживает Client mutex до завершения. Глобальная credential-запись рассчитана на один аккаунт/одну установку, не несколько профилей. Запись токена и settings не транзакционна; частичный сбой может оставить рассогласование. Memory zeroization не применяется. Credentials не логируются и не передаются в IPC; полный threat model не выполнялся.
+## 5. OAuth и токены
 
-## 5. Spotify API и обновление UI
+Verifier/state — по 32 случайных байта, URL-safe base64 без padding; challenge S256. Client ID валидируется в Rust. Исправлен HTML pattern: `{32}` теперь передаётся как literal, а не интерполируется Svelte. Secret не нужен. Scopes не расширялись: playback read/modify и private/collaborative playlist read.
 
-| Действие | Endpoint |
-| --- | --- |
-| playback | GET `/me/player?additional_types=track,episode` |
-| play / pause | PUT `/me/player/play`, `/me/player/pause` |
-| next / previous | POST `/me/player/next`, `/me/player/previous` |
-| seek / volume / shuffle / repeat | PUT соответствующего `/me/player/*` с query параметрами |
-| queue / enqueue | GET / POST `/me/player/queue` |
-| playlists | GET `/me/playlists?limit=20&offset=…` |
-| playlist_play | PUT `/me/player/play` с context_uri |
-| playlist_items | GET metadata `/playlists/{id}`, затем `/items?limit=20&offset=…` |
+Loopback bind на 127.0.0.1:43879 выполняется до открытия системного браузера. Redirect неизменен: `http://127.0.0.1:43879/callback`. Callback читает до конца HTTP headers, максимум 8192 байт, до 5 секунд на соединение. Принимает GET /callback с state/code, отклоняет duplicate state/code/error. Неверный метод, неверный state, неполный или malformed запрос получает 400 и не прекращает ожидание корректного callback. Валидный denial завершает flow с ошибкой.
 
-Playback poll каждые ~12 секунд при видимом окне; interval UI 500 мс, HTTP на каждый тик не выполняется. После команды задержка 600 мс и новый poll. Ошибка сети не переводит реальный режим в demo. UI вычисляет позицию из подтверждённой позиции и performance.now(), ограничивает duration; на паузе время не растёт. При перетаскивании seek значение poll не перезаписывает draft.
+Общий deadline при ожидании и обмене — 180 секунд, HTTP exchange timeout 20 секунд. `cancel_login` использует watch channel; после завершения flow listener освобождается. Только после exchange и успешного commit refresh token/settings браузеру отправляется 200 connected. Ошибка exchange/persistence даёт 400. Commit — точка завершения: после него cancellation/timeout не объявляют уже сохранённый вход неуспешным. Ответ браузеру имеет отдельный write timeout.
 
-Очередь обновляется при открытии, вручную, при initial mount и вместе с playback при видимой вкладке. Track URI проверяется в Rust: track type, 22 alphanumeric ID, либо HTTPS open.spotify.com/track/. Reorder/remove/прыжок на позицию отсутствуют. Плейлисты имеют пагинацию по 20, поиск только по загруженным страницам. Содержимое показывает первые 20; backend offset есть, UI продолжения нет. `playlists::can_read` использует наличие непустого поля metadata.items либо collaborative, а не независимую проверку owner ID: это эвристика, требующая аудита с реальными ответами Dev Mode. Поддерживаются поля item и legacy track в содержимом.
+Refresh хранится в Windows Credential Manager (`Sway` / `spotify-refresh`) через TokenStore production adapter; access только в памяти Rust. Тестовый adapter — in-memory, URL подмена доступна только из Rust tests. Refresh за 60 секунд до expiry, один повтор после 401, ротация записывается до применения access. Первичный access из code exchange по-прежнему не переиспользуется: первый запрос делает refresh. Disconnect/login сбрасывают access и прежний cooldown. Credential/settings rollback реализован при возвращаемой ошибке; crash-atomic транзакции между OS Credential Manager и JSON нет.
 
-204 означает null; 404 — нет активного устройства; 403 — объяснение доступа; 429 — Retry-After и общий cooldown. QUOTA_EXCEEDED распознаётся поиском строки в теле и даёт минимум 300 секунд. В повторном cooldown теряется исходный kind quota и выдаётся rate. Большие Retry-After, невалидные JSON и неожиданные схемы следует проверить. Ограничения queue/dev-mode не обходятся private endpoints или scraping.
+## 6. API, 429 и плейлисты
 
-## 6. Demo Mode
+Router оставляет только официальные `/me/player`, queue, playlists и `/playlists/{id}/items`. API-ограничения не обходятся. 204/пустой успешный body — null; UI обрабатывает как пустое состояние. 403 возвращается без повторов; 404 предлагает открыть Spotify. Неожиданный JSON/основная схема — response error вместо ложного успеха.
 
-Явное включение через `?demo=1` в browser preview или кнопку мастера в приложении. `demoPlayback` — один вымышленный track без настоящей обложки и URI. Ошибки реального API не включают demo. Маркировка есть в header/footer. Play/pause, seek, shuffle, repeat меняют только память; очередь содержит fixture. Playlist fixtures отсутствуют. Next/previous, enqueue, volume не симулируются полноценно; ряд кнопок в demo выглядит активным без соответствующего эффекта. Это известная неполнота preview, а не подтверждённая работа API. В проверенных UI-путях demo не делает Spotify-запросов; отдельного полного теста изоляции всех callback нет.
+429 в API и token endpoint идёт через общий обработчик. Retry-After понимает секунды и HTTP-date; некорректный header даёт 60 секунд, минимум 1. Защитный верхний предел — u32::MAX секунд. QUOTA_EXCEEDED даёт минимум 300 секунд. **Одинаковая фактическая длительность** используется для Rust Instant и retry_after DTO; повторное обращение во время cooldown сохраняет kind quota/rate и возвращает оставшееся время. UI показывает countdown и приостанавливает автоматические запросы. Cooldown хранится в памяти, не переживает завершение процесса; пользовательские API-команды не повторяются автоматически после ожидания.
 
-## 7. Windows-интеграции
+Для playlist items больше не запрашивается metadata и не вычисляется право через owner/items/collaborative: `/items` Spotify — источник истины. Список плейлистов и содержимое имеют пагинацию по 20. Content offset считается по числу полученных raw rows, включая unavailable/null item, иначе пропуски приводили бы к неверному offset. Загрузка следующих страниц прекращается по next=null или пустой странице. UI не передаёт произвольный next URL в backend. 403 отображается как ошибка без автоматического retry. Параллельное изменение playlist сервером может сместить offset: snapshot consistency не реализована.
 
-Окно без decorations, transparent=true, resizable=false; логические размеры меняет JS. Drag за SWAY. Tray icon генерируется в Rust; меню show/hide, pin toggle и exit. CloseRequested предотвращается и скрывает окно. Pin сохраняется в settings; изменение в tray не отправляет событие в UI, поэтому индикатор может устареть.
+## 7. Настройки и Always on Top
 
-Эффекты применяются window-vibrancy. Перед выбором очищаются Acrylic/Mica. Ошибки применения игнорируются; автоматической проверки доступности/визуального результата нет. CSS задаёт тёмную подложку и opacity только подложки. Это не гарантия реального размытия или корректного fallback на любой Windows. Состояние позиции сохраняется window-state только с флагом POSITION, мини-режим — localStorage. `current_monitor()==None` вызывает center; частичное попадание за экран и runtime отключение монитора не покрыты.
+UI отправляет patch только изменяемых полей. client_id и revision нельзя подменить через save_settings. Patch валидирует effect и finite opacity 0.7–1.0. На стороне Rust mutex удерживается через read/merge/window/persist/commit, в том числе при tray-toggle, поэтому UI patch не затрёт соседнее tray-изменение.
 
-Настройка start_hidden вызывает hide в setup, но последующие создание WebView/resize требуют проверки на мерцание. Автозапуск, WorkerW, системные hotkeys и single-instance plugin отсутствуют. Одновременные процессы конкурируют за callback port и один credential. Capabilities дают базовые core и несколько window permissions; scope пользовательских команд и CSP требуют отдельного security-review.
+Сначала применяется pin, затем JSON пишется во временный файл в том же каталоге, sync_all и atomic persist-replace. Если запись не удалась, pin откатывается; подтверждённая память не меняется. Ошибка rollback сообщается явно. Effect применяется после commit. UI держит локальный draft и возвращается к подтверждённому значению после ошибки. Ревизия увеличивается при commit; settings-changed отправляется для UI и tray, settings-error сообщает ошибку tray. UI игнорирует события с более старой revision. Event delivery/реальный Win32 pin требуют ручной проверки.
 
-## 8. Реализованное и частичное
+## 8. Остальные Windows-интеграции
 
-Реализованы кодовые пути OAuth/refresh, playback, commands, queue, playlist context, первые items, мастер, настройки, tray, pin и explicit demo. Typecheck/build/unit/component tests проходят; это не доказательство успешного Spotify E2E.
+Визуальный дизайн сохранён. Добавлены только состояния ошибок/cooldown, cancel и load more. Frameless transparent окно, logical mini/expanded sizes, tray hide/show/exit, close-to-tray, Acrylic/Mica/plain и позиция window-state остаются прежними. POSITION сохраняется плагином, mini — localStorage. Частичное выпадение за экран, runtime monitor disconnect, fallback effects и start_hidden не перерабатывались. Ошибки window-vibrancy по-прежнему игнорируются. Автозапуска, WorkerW и single-instance механизма нет.
 
-Частичны: полноценная типизация IPC, проверка ответов Spotify, playlist permission detection, content pagination, визуальный fallback, восстановление геометрии, обработка конкурирующих UI операций, интеграционное тестирование токенов. Оценка 80% в исходной отчётности — субъективная оценка реализации, не измерение качества и не основание принять релиз.
+## 9. Demo Mode
 
-## 9. Технический долг и гипотезы для проверки
+Явное включение через ?demo=1 или кнопку мастера; реальные сетевые ошибки не подставляют fixtures. Один вымышленный track, локальные pause/seek/shuffle/repeat, очередь fixture. Тест проверяет отсутствие Spotify IPC при паузе и переходе в playlists. Полная симуляция next/previous/enqueue/volume и playlist fixtures не добавлялась; это прежнее ограничение preview. Настройки demo локальны и не сохраняют Spotify-сессию. После выхода из demo мастер позволяет реальный вход.
 
-- `run()` silently drops вызовы во время busy: потенциальная потеря save, переключения вкладки или команды. Нет rollback UI-настроек при неудаче записи.
-- Поле client_id входит в save_settings; смена его вне login способна рассогласовать credential и настройки.
-- Mutex вокруг всех HTTP упрощает refresh, но блокирует команды на долгих запросах. UI не отменяет запросы при смене вкладок/unmount.
-- Poll after command и interval могут пересекаться; lastPoll меняется до результата. Нет общего command-throttle для быстрых последовательных действий.
-- Playback после ошибки остаётся последним успешным и продолжает интерполяцию до duration. Следует явно проверить stale/offline UX.
-- Playlist items и queue используют один items state; проверьте быстрое переключение вкладок и ответы в неверном порядке.
-- Проверки actions находятся в UI, не в Rust. Сервер Spotify остаётся конечной проверкой доступности. Некоторые defaults аргументов silently подставляют 0/false/off.
-- Settings записываются целиком обычным write без atomic rename; ошибки загрузки превращаются в defaults, ошибки эффектов/tray save подавляются.
-- Оригинальный manual HTTP callback слабее стандартного HTTP parser; особенно нужны fragmented requests, denial/state, slow clients и неправильные методы.
-- Реальные ответы API не нормализуются, optional/null поля и изменение схемы могут вызвать frontend исключения.
-- После подготовки восстановлены 20 повреждённых русских string literals в main.rs; логика команд не менялась. Нужна повторная native проверка сообщений tray и ошибок.
+## 10. Тесты и непроверенное
 
-Эти пункты — выводы чтения кода и гипотезы, а не утверждение о воспроизведённых инцидентах. В рамках подготовки не вносились функциональные изменения 0.1.1.
+20 UI/TS tests, 20 Rust tests; содержимое и команды подробно в VALIDATION. Добавлены настоящие loopback HTTP integration tests reqwest с вымышленными tokens. UI tests используют mocked Tauri, не нативное окно. Callback tests проверяют TCP parser, malformed/state/fragmentation, timeout/cancel и completion отдельно. Pin rollback тестируется через подставные window/persistence closures. Atomic persistence проверяется реальным временным файлом.
 
-## 10. Доказательства и пробелы тестирования
+Не проверены реальный Spotify Premium OAuth/refresh/Dev Mode, Credential Manager adapter, native tray/events, установка, подпись, DPI/multi-monitor и effects. Эти сценарии нельзя считать пройденными по unit tests. Новый exe/installer собран, но ручная приёмка 0.1.1 не выполнялась.
 
-Смотрите VALIDATION для команд и последнего результата. Автотесты: 5 Rust, 10 UI/TS в 3 файлах. Rust: PKCE RFC vector, state/denial callback, HTTP error mapping, URI parser, permission heuristic. UI: clock/pause/clamp, seek draft, restrictions, long title, empty state, playlist search, settings callback; App test проверяет network alert и вкладки через mock IPC.
+## 11. Остаточный технический долг и порядок аудита
 
-НЕТ интеграционных тестов реального HTTP/refresh rotation/backoff, Windows Credential Manager, OAuth browser callback, Tauri IPC/WebView capabilities и всей изоляции demo. Callback тестируется как функция разбора target, не как TCP listener. Settings callback в компоненте не доказывает сохранение на диск. Audit npm не заменяет security audit Rust или приложения.
+Сначала прочитайте App.svelte + requests.ts и stability.test.ts, затем auth.rs, spotify_client.rs + HTTP tests, settings.rs и main.rs, затем Tauri capabilities/CSP и manifests/lockfiles. Исходные требования остаются в prompts; они описывают 0.1.0, а не гарантии текущих тестов.
 
-Предыдущий этап подтвердил запуск exe и визуально проверил screenshot onboarding. Этот screenshot и build outputs остались локально, не включены в Git. Полной ручной приёмки Spotify Premium, tray, DPI/нескольких мониторов, эффектов, установки на чистую машину не было. Новая подготовка повторяет автоматические проверки и build; старый smoke test не следует трактовать как повторный E2E.
+Остаются: default settings при ошибке чтения/повреждении JSON без явного recovery UI; отсутствие crash-atomic связи credential/settings; минимальная, не полная JSON validation; единый backend HTTP mutex и отсутствие transport cancellation для reads; нет постоянного rate-limit state между процессами; одна глобальная credential запись и конкуренция нескольких экземпляров за OAuth port; host header callback не валидируется отдельно от state; event emit и effects best effort; отсутствие внешнего CI/native E2E. В случае ошибки OS rollback возможна рассинхронизация реального pin с подтверждённым состоянием, она явно сообщается.
 
-## 11. Порядок чтения для ChatGPT
+## 12. Дальнейшие рекомендации
 
-1. `prompts/sway_codex_mvp_windows11.md` — исходные требования; сопоставить с реальным кодом.
-2. `VALIDATION.md`, этот документ — уровень доказательств и непроверенные сценарии.
-3. `src-tauri/src/auth.rs`, `spotify_client.rs` — OAuth, token lifecycle, ошибки и cooldown.
-4. `src-tauri/src/main.rs`, `settings.rs`, `playlists.rs` — IPC, ввод, окно, persistence и разрешения.
-5. `src/App.svelte`, `src/lib.ts`, `src/demo.ts` — состояние, concurrency, trust boundary, preview.
-6. `src/MiniPlayer.svelte`, `QueuePanel.svelte`, `PlaylistPanel.svelte`, `Settings.svelte` — controls и краевые состояния.
-7. `src-tauri/tauri.conf.json`, `capabilities/main.json`, Cargo/npm manifests и lockfiles — CSP, разрешения и supply chain.
-8. Все `*.test.ts` и Rust `#[cfg(test)]` — отличить unit mocks от подтверждения E2E.
-
-## 12. Предварительные рекомендации для 0.1.1
-
-До разработки независимо подтвердить/опровергнуть гипотезы и оценить серьёзность. Предлагаемые приоритеты: (1) тестовый HTTP transport и token storage abstraction, refresh/rotation/429 интеграционные тесты; (2) runtime DTO validation и устойчивые UI операции вместо silent busy drop; (3) OAuth callback parser/cancel и точное сообщение об окончании входа; (4) Premium native E2E, tray/pin/settings rollback, multi-monitor/DPI и эффекты; (5) исправление подтверждённых дефектов, затем content pagination и полное demo disable/simulation. Новые функции, автозапуск и подпись обсуждать после отчёта аудита.
+До слияния выполнить ручную приёмку из VALIDATION и независимо проверить guard/ticket/revision границы. Затем обсудить typed DTO normalization, corrupt settings recovery, single-instance, credential crash recovery, более полный OAuth HTTP parser и нативные E2E. Не расширять Dev Mode scopes и не обходить 403. Новые продуктовые функции в этот этап не входили; PR предназначен для review и не сливается автоматически.

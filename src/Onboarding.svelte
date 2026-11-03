@@ -1,5 +1,6 @@
 <script lang="ts">
   export let busy = false;
+  export let cancel: () => void = () => {};
   export let connect: (id: string) => void;
   export let demo: () => void;
   export let open: (s: string) => void;
@@ -38,12 +39,13 @@
       bind:value={id}
       placeholder="32 символа из Dashboard"
       required
-      pattern="[a-fA-F0-9]{32}"
+      pattern={"[a-fA-F0-9]{32}"}
       disabled={busy}
     /><button class="primary" disabled={busy}
       >{busy ? "Ожидание входа в браузере…" : "Подключить Spotify ↗"}</button
     >
   </form>
+  {#if busy}<button onclick={cancel}>Отменить вход</button>{/if}
   <button class="link" onclick={demo} disabled={busy}
     >Посмотреть Demo Mode</button
   >

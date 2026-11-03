@@ -3,6 +3,8 @@
   export let items: Item[] = [];
   export let busy = false;
   export let readonly = false;
+  export let more = false;
+  export let loadMore: () => void = () => {};
   export let refresh: () => void;
   export let add: (s: string) => Promise<void>;
   export let open: (s: string) => void;
@@ -54,3 +56,7 @@
       >
     </div>{:else}<p class="empty">Очередь пуста или ещё не загружена.</p>{/each}
 </div>
+
+{#if readonly && more}<button disabled={busy} onclick={loadMore}
+    >Загрузить ещё</button
+  >{/if}
