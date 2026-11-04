@@ -21,6 +21,10 @@ pub fn build(
             None,
         ),
         "play" => ("PUT", "/me/player/play".into(), None),
+        "play_now" => {
+            let uri = spotify_client::track_uri(a["uri"].as_str().unwrap_or(""))?;
+            ("PUT", "/me/player/play".into(), Some(json!({"uris":[uri]})))
+        }
         "pause" => ("PUT", "/me/player/pause".into(), None),
         "next" => ("POST", "/me/player/next".into(), None),
         "previous" => ("POST", "/me/player/previous".into(), None),

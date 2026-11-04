@@ -87,3 +87,32 @@ it("persists setting changes through callback", async () => {
   await fireEvent.click(screen.getByLabelText("Поверх всех окон"));
   expect(save).toHaveBeenCalledTimes(1);
 });
+
+it("keeps queue Play Now available during an independent read, and disables unsupported items", async () => {
+  const playNow = vi.fn();
+  const item = demoPlayback.item!;
+  render(QueuePanel, {
+    items: [
+      item,
+      { ...item, name: "Unavailable", is_playable: false },
+      { ...item, name: "Local", is_local: true },
+    ],
+    loading: true,
+    playNow,
+    refresh: vi.fn(),
+    add: vi.fn(),
+    open: vi.fn(),
+  });
+  const play = screen.getByRole("button", {
+    name: "Воспроизвести сейчас: " + item.name,
+  });
+  expect(play).toBeEnabled();
+  await fireEvent.click(play);
+  expect(playNow).toHaveBeenCalledWith(item);
+  expect(
+    screen.getByRole("button", { name: "Воспроизвести сейчас: Unavailable" }),
+  ).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Воспроизвести сейчас: Local" }),
+  ).toBeDisabled();
+});

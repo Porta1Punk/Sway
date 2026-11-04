@@ -1,5 +1,70 @@
 use super::*;
 #[tokio::test]
+async fn mutation_ack_latency_does_not_wait_for_response_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release_headers, headers) = tokio::sync::oneshot::channel();
+    let (release_body, body) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 2048];
+        assert!(stream.read(&mut bytes).await.unwrap() > 0);
+        started.send(()).unwrap();
+        headers.await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = body.await;
+    });
+    let c = authenticated(&url);
+    let begin = Instant::now();
+    let command = tokio::spawn(async move {
+        c.request("fixture", reqwest::Method::PUT, "/me/player/pause", None)
+            .await
+    });
+    ready.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    release_headers.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), command)
+        .await
+        .expect("ACK must not wait for body")
+        .unwrap()
+        .unwrap();
+    println!(
+        "mock mutation ACK {} ms (150 ms injected server delay)",
+        begin.elapsed().as_millis()
+    );
+    release_body.send(()).ok();
+    server.await.unwrap();
+}
+#[tokio::test]
+async fn play_now_uses_single_track_uri_and_rejects_unsupported_types() {
+    let uri = "spotify:track:1234567890123456789012";
+    let (method, path, body) =
+        crate::commands::build("play_now", &serde_json::json!({"uri":uri})).unwrap();
+    assert_eq!(method, reqwest::Method::PUT);
+    assert_eq!(path, "/me/player/play");
+    assert_eq!(body, Some(serde_json::json!({"uris":[uri]})));
+    let (url, log, server) = mock(vec![(204, "", "")]).await;
+    let c = authenticated(&url);
+    c.request_named(0, "fixture", method, &path, body, "play_now")
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(log.lock().unwrap()[0].contains("\"uris\""));
+    assert_eq!(c.diagnostics()[0].action, "play_now");
+    for uri in [
+        "spotify:episode:1234567890123456789012",
+        "spotify:local:artist:album:track",
+        "https://evil.test/track/1234567890123456789012",
+        "",
+    ] {
+        assert!(crate::commands::build("play_now", &serde_json::json!({"uri":uri})).is_err());
+    }
+}
+#[tokio::test]
 async fn mutations_acknowledge_non_json_success_but_get_remains_strict() {
     for status in [200, 202, 204] {
         for body in [
@@ -174,6 +239,7 @@ async fn bodyless_reqwest_reproduces_411_and_all_commands_send_explicit_length()
 fn safe_diagnostics_do_not_echo_secrets() {
     let c = Client::default();
     let d = c.trace(
+        "fixture",
         &reqwest::Method::PUT,
         "/me/player/play?device_id=private-device",
         Some(403),
@@ -186,7 +252,7 @@ fn safe_diagnostics_do_not_echo_secrets() {
     assert!(d.device_selected);
     assert_eq!(map_error(400, false, 0).kind, "request");
     assert_eq!(map_error(503, false, 0).kind, "server");
-    let missing=c.trace(&reqwest::Method::PUT,"/me/player/pause",Some(404),br#"{"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}}"#,None);
+    let missing=c.trace("fixture",&reqwest::Method::PUT,"/me/player/pause",Some(404),br#"{"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}}"#,None);
     assert_eq!(missing.code.as_deref(), Some("NO_ACTIVE_DEVICE"));
     assert!(!missing.device_selected);
     assert!(crate::commands::build("unsupported", &serde_json::json!({})).is_err());

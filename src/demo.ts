@@ -2,7 +2,7 @@ import type { Playback } from "./lib";
 export const demoPlayback: Playback = {
   item: {
     name: "Evening, somewhere quiet",
-    uri: "",
+    uri: "spotify:track:0000000000000000000000",
     duration_ms: 224000,
     album: {
       images: [

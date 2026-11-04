@@ -244,12 +244,13 @@ async fn spotify(
         let offset = a["offset"].as_u64().unwrap_or(0);
         return state
             .client
-            .request_in_session(
+            .request_named(
                 epoch,
                 &id,
                 reqwest::Method::GET,
                 &format!("/playlists/{playlist_id}/items?limit=20&offset={offset}"),
                 None,
+                &action,
             )
             .await;
     }
@@ -263,7 +264,7 @@ async fn spotify(
     }
     state
         .client
-        .request_in_session(epoch, &id, method, &path, body)
+        .request_named(epoch, &id, method, &path, body, &action)
         .await
 }
 #[tauri::command]

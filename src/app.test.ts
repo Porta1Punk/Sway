@@ -7,6 +7,8 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
+    setMinSize: vi.fn(),
+    setMaxSize: vi.fn(),
     setSize: vi.fn(),
     isVisible: async () => true,
     hide: vi.fn(),
@@ -33,7 +35,7 @@ it("shows network errors and switches tabs without inventing playback", async ()
   );
   render(App);
   await waitFor(() =>
-    expect(screen.getByRole("alert")).toHaveTextContent("Нет связи с Spotify"),
+    expect(screen.getByRole("status")).toHaveTextContent("Нет связи с Spotify"),
   );
   expect(screen.getByText("Тишина — тоже пауза")).toBeInTheDocument();
   await fireEvent.click(screen.getByRole("button", { name: "Плейлисты" }));

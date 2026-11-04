@@ -1,4 +1,6 @@
 ﻿export interface Item {
+  is_local?: boolean;
+  is_playable?: boolean;
   name: string;
   uri: string;
   duration_ms: number;
@@ -15,7 +17,7 @@ export interface Playback {
   shuffle_state: boolean;
   repeat_state: string;
   device?: {
-    id?:string;
+    id?: string;
     name: string;
     is_restricted: boolean;
     supports_volume: boolean;

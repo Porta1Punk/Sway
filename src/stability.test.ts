@@ -12,6 +12,8 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
+    setMinSize: vi.fn(),
+    setMaxSize: vi.fn(),
     setSize: ipc.resize,
     isVisible: async () => true,
     hide: vi.fn(),
@@ -27,6 +29,34 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 import App from "./App.svelte";
+import { tick } from "svelte";
+it("measures UI intent separately from delayed ACK and immediate authoritative confirmation", async () => {
+  let reads = 0;
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (c === "get_diagnostics") return [];
+    if (a?.action === "playback")
+      return { ...structuredClone(demoPlayback), is_playing: ++reads === 1 };
+    if (a?.action === "pause") {
+      await new Promise((r) => setTimeout(r, 120));
+      return null;
+    }
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  await fireEvent.click(screen.getByRole("button", { name: "Пауза" }));
+  expect(screen.getByRole("button", { name: "Воспроизвести" })).toBeEnabled();
+  await waitFor(() => expect(reads).toBe(2));
+  await fireEvent.click(screen.getByTitle("Диагностика Spotify"));
+  await waitFor(() =>
+    expect(document.querySelector("pre")?.textContent).toContain("confirm_ms"),
+  );
+  const m = JSON.parse(document.querySelector("pre")!.textContent!)[0];
+  expect(m.ui_ms).toBeLessThan(m.ack_ms);
+  expect(m.ack_ms).toBeGreaterThanOrEqual(115);
+  expect(m.confirm_ms - m.ack_ms).toBeLessThan(500);
+  console.log("measured mock sync", JSON.stringify(m));
+});
 const settings = {
   client_id: "a".repeat(32),
   pinned: false,
@@ -52,9 +82,125 @@ it("restores compact native size immediately after loading account settings", as
   render(App);
   await waitFor(() =>
     expect(ipc.resize).toHaveBeenCalledWith(
-      expect.objectContaining({ width: 420, height: 188 }),
+      expect.objectContaining({ width: 420, height: 220 }),
     ),
   );
+});
+it("keeps acknowledged pause when the first post-command GET is stale", async () => {
+  let reads = 0;
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "playback")
+      return { ...structuredClone(demoPlayback), is_playing: ++reads < 3 };
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  await fireEvent.click(screen.getByRole("button", { name: "Пауза" }));
+  await waitFor(() => expect(reads).toBe(2));
+  expect(screen.getByRole("button", { name: "Воспроизвести" })).toBeEnabled();
+  ipc.handlers.get("spotify-local-signal")!({ payload: null });
+  await waitFor(() => expect(reads).toBeGreaterThanOrEqual(3), {
+    timeout: 2500,
+  });
+  expect(screen.getByRole("button", { name: "Воспроизвести" })).toBeEnabled();
+});
+it("rolls back a genuine command 403 without hiding it as a JSON error", async () => {
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "pause")
+      throw { kind: "forbidden", message: "Restriction violated (HTTP 403)" };
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  await fireEvent.click(screen.getByRole("button", { name: "Пауза" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "command:pause: Restriction violated (HTTP 403)",
+  );
+  expect(screen.getByRole("button", { name: "Пауза" })).toBeEnabled();
+  expect(screen.getByRole("alert")).not.toHaveTextContent("JSON");
+});
+it("renders intent before ACK and does not convert a follow-up GET error into command failure", async () => {
+  const ack = deferred<unknown>();
+  let reads = 0;
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "playback") {
+      if (++reads === 1) return structuredClone(demoPlayback);
+      throw { kind: "response", message: "GET schema failed" };
+    }
+    if (a?.action === "pause") return ack.promise;
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  const pauseButton = screen.getByRole("button", { name: "Пауза" });
+  const start = performance.now();
+  await fireEvent.click(pauseButton);
+  await tick();
+  const ui = performance.now() - start;
+  expect(screen.getByRole("button", { name: "Воспроизвести" })).toBeEnabled();
+  expect(ui).toBeLessThan(500);
+  ack.resolve(null);
+  await waitFor(() => expect(reads).toBe(2));
+  expect(screen.getByRole("button", { name: "Воспроизвести" })).toBeEnabled();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "playback: GET schema failed",
+  );
+  expect(screen.getByRole("alert")).not.toHaveTextContent("command:pause");
+  console.log(
+    `mock UI intent ${ui.toFixed(1)} ms; follow-up GET starts immediately on ACK`,
+  );
+});
+it("serializes frequent Pause/Play while preserving latest intent against stale GET", async () => {
+  const one = deferred<unknown>(),
+    two = deferred<unknown>();
+  const actions: string[] = [];
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "pause") {
+      actions.push("pause");
+      return one.promise;
+    }
+    if (a?.action === "play") {
+      actions.push("play");
+      return two.promise;
+    }
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  await fireEvent.click(screen.getByRole("button", { name: "Пауза" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Воспроизвести" }));
+  expect(screen.getByRole("button", { name: "Пауза" })).toBeEnabled();
+  expect(actions).toEqual(["pause"]);
+  one.resolve(null);
+  await waitFor(() => expect(actions).toEqual(["pause", "play"]));
+  two.resolve(null);
+  await tick();
+  expect(screen.getByRole("button", { name: "Пауза" })).toBeEnabled();
+});
+it("asks once before queue Play Now and sends a single official play_now command", async () => {
+  const item = {
+    ...demoPlayback.item!,
+    uri: "spotify:track:1234567890123456789012",
+  };
+  ipc.invoke.mockImplementation(async (c, a) =>
+    a?.action === "queue" ? { queue: [item] } : standard(c, a),
+  );
+  render(App);
+  await screen.findByRole("button", {
+    name: "Воспроизвести сейчас: " + item.name,
+  });
+  await fireEvent.click(
+    screen.getByRole("button", { name: "Воспроизвести сейчас: " + item.name }),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent("контекст");
+  await fireEvent.click(screen.getByRole("button", { name: "Воспроизвести" }));
+  await waitFor(() =>
+    expect(ipc.invoke).toHaveBeenCalledWith("spotify", {
+      action: "play_now",
+      arg: { uri: item.uri },
+    }),
+  );
+  expect(localStorage.getItem("sway-play-now-explained")).toBe("true");
 });
 it("returns failed volume changes to the confirmed value", async () => {
   ipc.invoke.mockImplementation(async (c, a) => {
@@ -199,7 +345,9 @@ it("shows server cooldown and avoids additional reads", async () => {
   });
   render(App);
   await waitFor(() =>
-    expect(screen.getByRole("alert")).toHaveTextContent("Повтор через 300 с"),
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Spotify · повтор через 300 с",
+    ),
   );
   await fireEvent.click(screen.getByText("Плейлисты"));
   expect(
@@ -239,4 +387,34 @@ it("offers cancellation while OAuth is pending", async () => {
   await fireEvent.click(screen.getByText("Подключить Spotify ↗"));
   await fireEvent.click(await screen.findByText("Отменить вход"));
   await waitFor(() => expect(ipc.invoke).toHaveBeenCalledWith("cancel_login"));
+});
+
+it("dismisses coalesced long compact toasts without removing playback controls", async () => {
+  localStorage.setItem("sway-expanded", "false");
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "pause")
+      throw {
+        kind: "forbidden",
+        message: "HTTP 403 " + "Restriction violated ".repeat(20),
+      };
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByRole("button", { name: "Пауза" });
+  vi.useFakeTimers();
+  try {
+    await fireEvent.click(screen.getByRole("button", { name: "Пауза" }));
+    await tick();
+    await fireEvent.click(screen.getByRole("button", { name: "Пауза" }));
+    await tick();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("alert")).toHaveTextContent("×2");
+    expect(screen.getByRole("slider", { name: "Позиция" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Пауза" })).toBeEnabled();
+    await vi.advanceTimersByTimeAsync(4501);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("slider", { name: "Позиция" })).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
 });

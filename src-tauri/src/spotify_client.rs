@@ -180,6 +180,7 @@ impl Client {
     }
     fn trace(
         &self,
+        action: &str,
         method: &reqwest::Method,
         path: &str,
         status: Option<u16>,
@@ -225,13 +226,7 @@ impl Client {
             })
             .map(str::to_owned);
         let d = Diagnostic {
-            action: match endpoint {
-                "/me/player" => "playback",
-                "/me/playlists" => "playlists",
-                "/playlists/:id/items" => "playlist_items",
-                _ => endpoint.rsplit('/').next().unwrap_or("unknown"),
-            }
-            .into(),
+            action: action.into(),
             method: method.to_string(),
             endpoint: endpoint.into(),
             status,
@@ -308,15 +303,17 @@ impl Client {
         body: Option<Value>,
     ) -> Result<Value, ApiError> {
         let epoch = self.session.lock().await.generation;
-        self.request_in_session(epoch, id, method, path, body).await
+        self.request_named(epoch, id, method, path, body, "fixture")
+            .await
     }
-    pub async fn request_in_session(
+    pub async fn request_named(
         &self,
         epoch: u64,
         id: &str,
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
+        action: &str,
     ) -> Result<Value, ApiError> {
         let mut rejected = None;
         for attempt in 0..2 {
@@ -363,7 +360,8 @@ impl Client {
                             "Нет связи с Spotify"
                         },
                     );
-                    error.diagnostic = Some(Box::new(self.trace(&method, path, None, &[], None)));
+                    error.diagnostic =
+                        Some(Box::new(self.trace(action, &method, path, None, &[], None)));
                     return Err(error);
                 }
             };
@@ -374,7 +372,7 @@ impl Client {
             if method != reqwest::Method::GET && (200..300).contains(&status) {
                 let state = self.session.lock().await;
                 check_epoch(&state, epoch)?;
-                self.trace(&method, path, Some(status), &[], None);
+                self.trace(action, &method, path, Some(status), &[], None);
                 return Ok(Value::Null);
             }
             let bytes = response.bytes().await;
@@ -382,15 +380,21 @@ impl Client {
             check_epoch(&state, epoch)?;
             let bytes = bytes.map_err(|e| {
                 let mut error = transport_error(&e);
-                error.diagnostic =
-                    Some(Box::new(self.trace(&method, path, Some(status), &[], None)));
+                error.diagnostic = Some(Box::new(self.trace(
+                    action,
+                    &method,
+                    path,
+                    Some(status),
+                    &[],
+                    None,
+                )));
                 error
             })?;
             let retry = headers
                 .get("retry-after")
                 .and_then(|h| h.to_str().ok())
                 .map(retry_after);
-            let diagnostic = self.trace(&method, path, Some(status), &bytes, retry);
+            let diagnostic = self.trace(action, &method, path, Some(status), &bytes, retry);
             if status == 429 {
                 let mut e = state.limited(&headers, &String::from_utf8_lossy(&bytes));
                 e.diagnostic = Some(Box::new(diagnostic));
@@ -412,9 +416,15 @@ impl Client {
             if status == 204 || bytes.is_empty() {
                 return Ok(Value::Null);
             }
-            let value: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| ApiError::new("response", "Некорректный ответ Spotify"))?;
-            validate(path, &value)?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                let mut e = ApiError::new("response", "Некорректный JSON в ответе GET Spotify");
+                e.diagnostic = Some(Box::new(diagnostic.clone()));
+                e
+            })?;
+            validate(path, &value).map_err(|mut e| {
+                e.diagnostic = Some(Box::new(diagnostic));
+                e
+            })?;
             return Ok(value);
         }
         Err(ApiError::new("auth", "Повторите вход"))

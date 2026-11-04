@@ -3,6 +3,13 @@
   import { art, artist, type Item } from "./lib";
   export let items: Item[] = [];
   export let busy = false;
+  export let loading = false;
+  export let playingUri = "";
+  export let playNow: ((item: Item) => void) | undefined = undefined;
+  const playable = (item: Item) =>
+    !item.is_local &&
+    item.is_playable !== false &&
+    /^spotify:track:[A-Za-z0-9]{22}$/.test(item.uri);
   export let readonly = false;
   export let more = false;
   export let loadMore: () => void = () => {};
@@ -14,8 +21,8 @@
 
 <div class="paneltools">
   <small>{readonly ? "СОДЕРЖИМОЕ ПЛЕЙЛИСТА" : "ДАЛЕЕ ПО ПОРЯДКУ"}</small><button
-    class:loading={busy}
-    disabled={busy}
+    class:loading
+    disabled={busy || loading}
     onclick={refresh}
     aria-label="Обновить очередь"><Icon name="refresh" size={16} /></button
   >
@@ -41,7 +48,10 @@
     >
   </form>{/if}
 <div class="list">
-  {#each items as item, index}<div class="row">
+  {#each items as item, index}<div
+      class="row"
+      class:current={playingUri === item.uri}
+    >
       <span class="index">{index + 1}</span>{#if art(item)}<img
           src={art(item)}
           alt=""
@@ -51,13 +61,24 @@
           >{artist(item)}</small
         >
       </div>
+      {#if playNow}<button
+          class="row-play"
+          aria-label={"Воспроизвести сейчас: " + item.name}
+          title={playable(item)
+            ? "Воспроизвести сейчас · может изменить контекст и очередь"
+            : "Недоступно: локальный файл, неподдерживаемый URI или ограничение Spotify"}
+          disabled={busy || !playable(item)}
+          onclick={() => playNow?.(item)}><Icon name="play" size={16} /></button
+        >{/if}
       <button
         aria-label="Открыть трек в Spotify"
         onclick={() => open(item.external_urls?.spotify ?? "spotify:")}
         ><Icon name="external" size={15} /></button
       >
     </div>{:else}<p class="empty">
-      {busy ? "Загружаем очередь…" : "Очередь пуста или ещё не загружена."}
+      {busy || loading
+        ? "Загружаем очередь…"
+        : "Очередь пуста или ещё не загружена."}
     </p>{/each}
 </div>
 
