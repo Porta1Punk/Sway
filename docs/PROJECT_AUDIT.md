@@ -41,7 +41,7 @@ Tickets дают каждому read номер и epoch сессии. Новы�
 
 ## 4. IPC и контракты
 
-Backend содержит async Mutex<Client>, Mutex<Settings> и отдельный канал отмены OAuth. Вызовы: get_settings, save_settings, login, cancel_login, disconnect, spotify, open_link. HTTP сериализован Client mutex: refresh не конкурирует с обычным запросом. ID аккаунта читается после получения Client lock, чтобы запрос после disconnect не использовал прежний ID.
+Backend содержит Client с внутренним async Mutex<Session>, Mutex<Settings> и отдельный канал отмены OAuth. Вызовы: get_settings, save_settings, login, cancel_login, disconnect, spotify, open_link. Обычный HTTP выполняется без session mutex; refresh и credential rotation удерживают session mutex. ID аккаунта и generation читаются после получения session lock, чтобы запрос после disconnect не использовал прежний ID.
 
 API host и path формируются Rust-router по allowlist action. Rust возвращает ApiError(kind,message,retry_after); локальные команды — строки ошибок. Ответы Spotify остаются serde_json::Value, но базовые playback/queue/page/item shapes проверяются до передачи в UI. Это минимальная структурная валидация, не полная схема всех полей Spotify. TS types не генерируются из Rust, полный сквозной типизированный контракт остаётся долгом.
 
@@ -79,7 +79,7 @@ UI отправляет patch только изменяемых полей. clie
 
 ## 10. Тесты и непроверенное
 
-20 UI/TS tests, 20 Rust tests; содержимое и команды подробно в VALIDATION. Добавлены настоящие loopback HTTP integration tests reqwest с вымышленными tokens. UI tests используют mocked Tauri, не нативное окно. Callback tests проверяют TCP parser, malformed/state/fragmentation, timeout/cancel и completion отдельно. Pin rollback тестируется через подставные window/persistence closures. Atomic persistence проверяется реальным временным файлом.
+20 UI/TS tests, 23 Rust tests; содержимое и команды подробно в VALIDATION. Добавлены настоящие loopback HTTP integration tests reqwest с вымышленными tokens. UI tests используют mocked Tauri, не нативное окно. Callback tests проверяют TCP parser, malformed/state/fragmentation, timeout/cancel и completion отдельно. Pin rollback тестируется через подставные window/persistence closures. Atomic persistence проверяется реальным временным файлом.
 
 Не проверены реальный Spotify Premium OAuth/refresh/Dev Mode, Credential Manager adapter, native tray/events, установка, подпись, DPI/multi-monitor и effects. Эти сценарии нельзя считать пройденными по unit tests. Новый exe/installer собран, но ручная приёмка 0.1.1 не выполнялась.
 
@@ -87,8 +87,18 @@ UI отправляет patch только изменяемых полей. clie
 
 Сначала прочитайте App.svelte + requests.ts и stability.test.ts, затем auth.rs, spotify_client.rs + HTTP tests, settings.rs и main.rs, затем Tauri capabilities/CSP и manifests/lockfiles. Исходные требования остаются в prompts; они описывают 0.1.0, а не гарантии текущих тестов.
 
-Остаются: default settings при ошибке чтения/повреждении JSON без явного recovery UI; отсутствие crash-atomic связи credential/settings; минимальная, не полная JSON validation; единый backend HTTP mutex и отсутствие transport cancellation для reads; нет постоянного rate-limit state между процессами; одна глобальная credential запись и конкуренция нескольких экземпляров за OAuth port; host header callback не валидируется отдельно от state; event emit и effects best effort; отсутствие внешнего CI/native E2E. В случае ошибки OS rollback возможна рассинхронизация реального pin с подтверждённым состоянием, она явно сообщается.
+Остаются: default settings при ошибке чтения/повреждении JSON без явного recovery UI; отсутствие crash-atomic связи credential/settings; минимальная, не полная JSON validation; отсутствие transport cancellation для уже отправленных reads; нет постоянного rate-limit state между процессами; одна глобальная credential запись и конкуренция нескольких экземпляров за OAuth port; host header callback не валидируется отдельно от state; event emit и effects best effort; отсутствие внешнего CI/native E2E. В случае ошибки OS rollback возможна рассинхронизация реального pin с подтверждённым состоянием, она явно сообщается.
 
 ## 12. Дальнейшие рекомендации
 
 До слияния выполнить ручную приёмку из VALIDATION и независимо проверить guard/ticket/revision границы. Затем обсудить typed DTO normalization, corrupt settings recovery, single-instance, credential crash recovery, более полный OAuth HTTP parser и нативные E2E. Не расширять Dev Mode scopes и не обходить 403. Новые продуктовые функции в этот этап не входили; PR предназначен для review и не сливается автоматически.
+
+## Дополнение к PR #1: конкурентный transport
+
+Путь: независимый UI read / очередь пользовательских команд → Tauri spotify → snapshot client_id + generation под session lock → request_in_session. Неизменяемый reqwest Client разделяется между вызовами. Блокировка снимается перед send и чтением body, затем вновь берётся для проверки поколения сессии и обработки 401/429. Медленный queue/playlist GET больше не удерживает pause/next/seek.
+
+Выбран минимальный вариант вместо отдельных независимых Client для reads/commands: единое состояние авторизации и cooldown сохраняется. Refresh HTTP, ротация credential и login/disconnect сериализуются session mutex. Версия access token предотвращает повторный refresh для нескольких 401 от одной версии, даже если token endpoint возвращает ту же строку access token. Поколение изменяется при login/disconnect; ответы старого поколения (200/401/429) отклоняются до refresh, изменения cooldown или выдачи данных. Конкурентные 429 сохраняют максимальный deadline и признак quota.
+
+Добавлены три теста с реальным loopback HTTP: (1) queue GET заблокирован, pause достигает endpoint и завершается до освобождения queue; затем имитируется disconnect/reconnect, поздние 200/401/429 отклоняются и не изменяют новую сессию; (2) одновременные 401 выполняют один refresh и одну ротацию; (3) конкурентные 429 не сокращают общий cooldown, следующая команда блокируется локально. Итог: 23 Rust tests и 20 UI tests. Settings/credential переход моделируется через тот же Session::clear_session, реальный Windows Credential Manager и native IPC этим тестом не покрываются.
+
+Ограничения: команда может ждать необходимый refresh или незавершённый login, но не обычный GET; уже отправленные запросы не отменяются физически, поэтому remote side effect команды может произойти после disconnect. Запрос, прошедший проверку cooldown до поступления конкурентного 429, может уже находиться в сети; остановить его задним числом нельзя. Native/Premium ручная приёмка и остальные ограничения выше сохраняются. Новых функций и изменений дизайна нет.

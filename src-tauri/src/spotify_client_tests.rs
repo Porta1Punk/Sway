@@ -70,8 +70,8 @@ fn client(url: &str) -> (Client, Memory) {
 }
 fn authenticated(url: &str) -> Client {
     let (mut c, _) = client(url);
-    c.access = "fixture-access".into();
-    c.expires = Instant::now() + Duration::from_secs(3600);
+    c.session.get_mut().access = "fixture-access".into();
+    c.session.get_mut().expires = Instant::now() + Duration::from_secs(3600);
     c
 }
 #[tokio::test]
@@ -91,7 +91,7 @@ async fn refresh_rotation_and_single_401_retry() {
         (200, "", r#"{"queue":[]}"#),
     ])
     .await;
-    let (mut c, store) = client(&url);
+    let (c, store) = client(&url);
     assert_eq!(
         c.request("client", reqwest::Method::GET, "/me/player/queue", None)
             .await
@@ -113,7 +113,7 @@ async fn second_401_is_not_retried_forever() {
         (401, "", "{}"),
     ])
     .await;
-    let mut c = authenticated(&url);
+    let c = authenticated(&url);
     assert_eq!(
         c.request("x", reqwest::Method::GET, "/me/player/queue", None)
             .await
@@ -127,7 +127,7 @@ async fn second_401_is_not_retried_forever() {
 #[tokio::test]
 async fn forbidden_is_not_retried() {
     let (url, log, task) = mock(vec![(403, "", "{}")]).await;
-    let mut c = authenticated(&url);
+    let c = authenticated(&url);
     assert_eq!(
         c.request(
             "x",
@@ -164,10 +164,10 @@ async fn quota_cooldown_and_ui_duration_agree() {
         .unwrap_err();
     assert_eq!(second.kind, "quota");
     assert_eq!(second.retry_after, Some(300));
-    c.clear_session();
-    assert!(c.access.is_empty());
-    assert!(c.cooldown <= Instant::now());
-    assert!(c.cooldown_error.is_none());
+    c.session.get_mut().clear_session();
+    assert!(c.session.get_mut().access.is_empty());
+    assert!(c.session.get_mut().cooldown <= Instant::now());
+    assert!(c.session.get_mut().cooldown_error.is_none());
     task.await.unwrap();
     assert_eq!(log.lock().unwrap().len(), 1);
 }
@@ -182,7 +182,7 @@ async fn rate_limit_and_expiry() {
             .retry_after,
         Some(7)
     );
-    c.cooldown = Instant::now();
+    c.session.get_mut().cooldown = Instant::now();
     assert!(c
         .request("x", reqwest::Method::GET, "/me/player?x", None)
         .await
@@ -198,7 +198,7 @@ async fn token_endpoint_quota_is_also_respected() {
         r#"{"error":"QUOTA_EXCEEDED"}"#,
     )])
     .await;
-    let (mut c, _) = client(&url);
+    let (c, _) = client(&url);
     let e = c
         .request("x", reqwest::Method::GET, "/me/player/queue", None)
         .await
@@ -217,7 +217,7 @@ async fn empty_and_unexpected_responses() {
         (200, "", r#"{"is_playing":true,"item":{"name":"bad"}}"#),
     ])
     .await;
-    let mut c = authenticated(&url);
+    let c = authenticated(&url);
     for _ in 0..2 {
         assert!(c
             .request("x", reqwest::Method::GET, "/me/player?x", None)
@@ -241,7 +241,7 @@ async fn network_unavailable() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    let mut c = authenticated(&url);
+    let c = authenticated(&url);
     assert_eq!(
         c.request("x", reqwest::Method::GET, "/me/player/queue", None)
             .await
@@ -257,4 +257,154 @@ fn retry_header_defaults_and_bounds() {
     assert_eq!(retry_after("999999999999"), u32::MAX as u64);
     let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(30));
     assert!((29..=31).contains(&retry_after(&date)));
+}
+#[tokio::test]
+async fn parallel_429_keeps_longest_shared_cooldown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut b = [0; 2048];
+            assert!(s.read(&mut b).await.unwrap() > 0);
+            sockets.push(s);
+        }
+        for (mut s, wait) in sockets.into_iter().zip([300, 1]) {
+            s.write_all(format!("HTTP/1.1 429 Test\r\nRetry-After: {wait}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        }
+    });
+    let c = authenticated(&url);
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            c.request("id", reqwest::Method::GET, "/me/player/queue", None),
+            c.request("id", reqwest::Method::PUT, "/me/player/pause", None)
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.unwrap_err().kind, "rate");
+    assert_eq!(b.unwrap_err().kind, "rate");
+    server.await.unwrap();
+    let e = c
+        .request("id", reqwest::Method::PUT, "/me/player/pause", None)
+        .await
+        .unwrap_err();
+    assert!(e.retry_after.unwrap() >= 299);
+}
+// The first socket remains blocked until pause has reached the independent endpoint.
+#[tokio::test]
+async fn pause_bypasses_blocked_queue_and_old_session_responses_are_rejected() {
+    for status in [200, 401, 429] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, unblock) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut queue, _) = listener.accept().await.unwrap();
+            let mut data = [0; 2048];
+            let n = queue.read(&mut data).await.unwrap();
+            assert!(String::from_utf8_lossy(&data[..n]).starts_with("GET /me/player/queue"));
+            started.send(()).unwrap();
+            let (mut pause, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("pause was blocked behind queue")
+                .unwrap();
+            let n = pause.read(&mut data).await.unwrap();
+            assert!(String::from_utf8_lossy(&data[..n]).starts_with("PUT /me/player/pause"));
+            pause
+                .write_all(b"HTTP/1.1 204 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            unblock.await.unwrap();
+            let body = r#"{"queue":[]}"#;
+            queue.write_all(format!("HTTP/1.1 {status} Test\r\nRetry-After: 300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let c = Arc::new(authenticated(&url));
+        let read_client = c.clone();
+        let read = tokio::spawn(async move {
+            read_client
+                .request("old", reqwest::Method::GET, "/me/player/queue", None)
+                .await
+        });
+        ready.await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            c.request("old", reqwest::Method::PUT, "/me/player/pause", None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        {
+            let mut session = c.session.lock().await;
+            session.clear_session();
+            session.access = "reconnected".into();
+            session.expires = Instant::now() + Duration::from_secs(3600);
+        }
+        release.send(()).unwrap();
+        assert_eq!(read.await.unwrap().unwrap_err().kind, "auth");
+        server.await.unwrap();
+        let session = c.session.lock().await;
+        assert_eq!(session.access, "reconnected");
+        assert!(session.cooldown <= Instant::now());
+    }
+}
+#[tokio::test]
+async fn simultaneous_401_refreshes_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut old = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut b = [0; 2048];
+            assert!(stream.read(&mut b).await.unwrap() > 0);
+            old.push(stream);
+        }
+        for mut s in old {
+            s.write_all(b"HTTP/1.1 401 Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        let (mut token, _) = listener.accept().await.unwrap();
+        let mut b = [0; 2048];
+        let n = token.read(&mut b).await.unwrap();
+        assert!(String::from_utf8_lossy(&b[..n]).starts_with("POST /token"));
+        let body = r#"{"access_token":"new","expires_in":3600,"refresh_token":"rotated"}"#;
+        token
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let n = s.read(&mut b).await.unwrap();
+            let request = String::from_utf8_lossy(&b[..n]);
+            assert!(!request.starts_with("POST /token"));
+            assert!(request.contains("Bearer new"));
+            s.write_all(b"HTTP/1.1 204 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let (mut c, store) = client(&url);
+    c.session.get_mut().access = "old".into();
+    c.session.get_mut().expires = Instant::now() + Duration::from_secs(3600);
+    let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            c.request("id", reqwest::Method::GET, "/me/player/queue", None),
+            c.request("id", reqwest::Method::PUT, "/me/player/pause", None)
+        )
+    })
+    .await
+    .unwrap();
+    a.unwrap();
+    b.unwrap();
+    server.await.unwrap();
+    assert_eq!(store.read().unwrap(), "rotated");
 }

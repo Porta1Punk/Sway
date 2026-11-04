@@ -11,7 +11,7 @@ use tauri::{
 };
 struct Backend {
     auth_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
-    client: tokio::sync::Mutex<Client>,
+    client: Client,
     settings: std::sync::Mutex<settings::Settings>,
 }
 fn lock_settings(s: &Backend) -> Result<settings::Settings, String> {
@@ -102,7 +102,7 @@ async fn login(
         }
         *pending = Some(tx);
     }
-    let mut c = state.client.lock().await;
+    let mut c = state.client.session.lock().await;
     let result = auth::authorize(&client_id, rx, |token| {
         let mut guard = state.settings.lock().map_err(|_| "Ошибка настроек")?;
         let mut next = guard.clone();
@@ -143,7 +143,7 @@ async fn login(
 }
 #[tauri::command]
 async fn disconnect(app: tauri::AppHandle, state: State<'_, Backend>) -> Result<(), String> {
-    let mut c = state.client.lock().await;
+    let mut c = state.client.session.lock().await;
     let mut guard = state.settings.lock().map_err(|_| "Ошибка настроек")?;
     let entry = spotify_client::entry()?;
     let previous = match entry.get_password() {
@@ -183,11 +183,15 @@ async fn spotify(
         if playlist_id.len() != 22 || !playlist_id.bytes().all(|c| c.is_ascii_alphanumeric()) {
             return Err(ApiError::new("input", "Некорректный playlist ID"));
         }
-        let mut client = state.client.lock().await;
+        let session = state.client.session.lock().await;
+        let epoch = session.generation;
         let id = lock_settings(&state)?.client_id;
+        drop(session);
         let offset = a["offset"].as_u64().unwrap_or(0);
-        return client
-            .request(
+        return state
+            .client
+            .request_in_session(
+                epoch,
                 &id,
                 reqwest::Method::GET,
                 &format!("/playlists/{playlist_id}/items?limit=20&offset={offset}"),
@@ -268,13 +272,17 @@ async fn spotify(
         }
         _ => return Err(ApiError::new("input", "Неизвестная команда")),
     };
-    let mut client = state.client.lock().await;
+    let session = state.client.session.lock().await;
+    let epoch = session.generation;
     let id = lock_settings(&state)?.client_id;
+    drop(session);
     if id.is_empty() {
         return Err(ApiError::new("auth", "Подключите Spotify"));
     }
-    client
-        .request(
+    state
+        .client
+        .request_in_session(
+            epoch,
             &id,
             reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|_| ApiError::new("input", "Метод"))?,
@@ -313,7 +321,7 @@ fn main() {
                 w.hide()?;
             }
             app.manage(Backend {
-                client: tokio::sync::Mutex::new(Client::default()),
+                client: Client::default(),
                 settings: std::sync::Mutex::new(s),
                 auth_cancel: std::sync::Mutex::new(None),
             });

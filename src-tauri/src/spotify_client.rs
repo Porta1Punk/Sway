@@ -44,13 +44,18 @@ pub fn map_error(status: u16, quota: bool, wait: u64) -> ApiError {
 }
 pub struct Client {
     pub http: reqwest::Client,
+    pub session: tokio::sync::Mutex<Session>,
+    api_base: String,
+    token_url: String,
+    store: Box<dyn TokenStore>,
+}
+pub struct Session {
+    token_version: u64,
+    pub generation: u64,
     pub access: String,
     pub expires: Instant,
     pub cooldown: Instant,
     cooldown_error: Option<ApiError>,
-    api_base: String,
-    token_url: String,
-    store: Box<dyn TokenStore>,
 }
 pub trait TokenStore: Send + Sync {
     fn read(&self) -> Result<String, ApiError>;
@@ -76,10 +81,14 @@ impl Default for Client {
                 .timeout(Duration::from_secs(20))
                 .build()
                 .expect("HTTP client"),
-            access: String::new(),
-            expires: Instant::now(),
-            cooldown: Instant::now(),
-            cooldown_error: None,
+            session: tokio::sync::Mutex::new(Session {
+                token_version: 0,
+                generation: 0,
+                access: String::new(),
+                expires: Instant::now(),
+                cooldown: Instant::now(),
+                cooldown_error: None,
+            }),
             api_base: "https://api.spotify.com/v1".into(),
             token_url: "https://accounts.spotify.com/api/token".into(),
             store: Box::new(WindowsStore),
@@ -96,8 +105,9 @@ struct Token {
     expires_in: u64,
     refresh_token: Option<String>,
 }
-impl Client {
+impl Session {
     pub fn clear_session(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.access.clear();
         self.expires = Instant::now();
         self.cooldown = Instant::now();
@@ -111,12 +121,34 @@ impl Client {
             .unwrap_or(60);
         let quota = raw.contains("QUOTA_EXCEEDED");
         let wait = if quota { wait.max(300) } else { wait };
-        self.cooldown = Instant::now() + Duration::from_secs(wait);
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        if deadline < self.cooldown {
+            if quota {
+                self.cooldown_error = Some(map_error(
+                    429,
+                    true,
+                    self.cooldown
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        + 1,
+                ));
+            }
+            return check_cooldown(self).unwrap_err();
+        }
+        let quota = quota
+            || self.cooldown > Instant::now()
+                && self
+                    .cooldown_error
+                    .as_ref()
+                    .is_some_and(|e| e.kind == "quota");
+        self.cooldown = deadline;
         let e = map_error(429, quota, wait);
         self.cooldown_error = Some(e.clone());
         e
     }
-    pub async fn refresh(&mut self, id: &str) -> Result<(), ApiError> {
+}
+impl Client {
+    async fn refresh(&self, state: &mut Session, id: &str) -> Result<(), ApiError> {
         let refresh = self.store.read()?;
         let r = self
             .http
@@ -133,7 +165,7 @@ impl Client {
             if r.status().as_u16() == 429 {
                 let headers = r.headers().clone();
                 let raw = r.text().await.unwrap_or_default();
-                return Err(self.limited(&headers, &raw));
+                return Err(state.limited(&headers, &raw));
             }
             if r.status().as_u16() == 400 {
                 return Err(ApiError::new(
@@ -156,66 +188,78 @@ impl Client {
             }
             self.store.write(&v)?;
         }
-        self.access = t.access_token;
-        self.expires = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(60));
+        state.access = t.access_token;
+        state.token_version = state.token_version.wrapping_add(1);
+        state.expires = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(60));
         Ok(())
     }
-    pub async fn request(
-        &mut self,
+    #[cfg(test)]
+    async fn request(
+        &self,
         id: &str,
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, ApiError> {
-        if self.cooldown > Instant::now() {
-            let mut e = self
-                .cooldown_error
-                .clone()
-                .unwrap_or_else(|| ApiError::new("rate", "Ожидание лимита Spotify"));
-            e.retry_after = Some(
-                self.cooldown
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    + 1,
-            );
-            return Err(e);
-        }
-        if self.access.is_empty() || self.expires <= Instant::now() {
-            self.refresh(id).await?;
-        }
+        let epoch = self.session.lock().await.generation;
+        self.request_in_session(epoch, id, method, path, body).await
+    }
+    pub async fn request_in_session(
+        &self,
+        epoch: u64,
+        id: &str,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, ApiError> {
+        let mut rejected = None;
         for attempt in 0..2 {
-            let mut req = self
+            let (token, version) = {
+                let mut state = self.session.lock().await;
+                check_epoch(&state, epoch)?;
+                check_cooldown(&state)?;
+                if state.access.is_empty()
+                    || state.expires <= Instant::now()
+                    || rejected == Some(state.token_version)
+                {
+                    self.refresh(&mut state, id).await?;
+                }
+                (state.access.clone(), state.token_version)
+            };
+            let mut request = self
                 .http
                 .request(method.clone(), format!("{}{path}", self.api_base))
-                .bearer_auth(&self.access);
+                .bearer_auth(&token);
             if let Some(ref b) = body {
-                req = req.json(b);
+                request = request.json(b);
             }
-            let r = req
-                .send()
-                .await
-                .map_err(|_| ApiError::new("network", "Нет связи с Spotify"))?;
-            let status = r.status().as_u16();
+            // No session lock during ordinary Spotify HTTP, including response bodies.
+            let response = request.send().await;
+            let response = match response {
+                Ok(r) => r,
+                Err(_) => {
+                    let state = self.session.lock().await;
+                    check_epoch(&state, epoch)?;
+                    return Err(ApiError::new("network", "Нет связи с Spotify"));
+                }
+            };
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let bytes = response.bytes().await;
+            let mut state = self.session.lock().await;
+            check_epoch(&state, epoch)?;
+            let bytes = bytes.map_err(|_| ApiError::new("network", "Ошибка чтения ответа"))?;
+            if status == 429 {
+                return Err(state.limited(&headers, &String::from_utf8_lossy(&bytes)));
+            }
             if status == 401 && attempt == 0 {
-                self.refresh(id).await?;
+                rejected = Some(version);
                 continue;
             }
-            if status == 204 {
-                return Ok(Value::Null);
-            }
             if status >= 400 {
-                let headers = r.headers().clone();
-                let raw = r.text().await.unwrap_or_default();
-                if status == 429 {
-                    return Err(self.limited(&headers, &raw));
-                }
                 return Err(map_error(status, false, 0));
             }
-            let bytes = r
-                .bytes()
-                .await
-                .map_err(|_| ApiError::new("network", "Ошибка чтения ответа"))?;
-            if bytes.is_empty() {
+            if status == 204 || bytes.is_empty() {
                 return Ok(Value::Null);
             }
             let value: Value = serde_json::from_slice(&bytes)
@@ -224,6 +268,31 @@ impl Client {
             return Ok(value);
         }
         Err(ApiError::new("auth", "Повторите вход"))
+    }
+}
+fn check_epoch(state: &Session, epoch: u64) -> Result<(), ApiError> {
+    if state.generation != epoch {
+        Err(ApiError::new("auth", "Сессия изменена"))
+    } else {
+        Ok(())
+    }
+}
+fn check_cooldown(state: &Session) -> Result<(), ApiError> {
+    if state.cooldown > Instant::now() {
+        let mut e = state
+            .cooldown_error
+            .clone()
+            .unwrap_or_else(|| map_error(429, false, 60));
+        e.retry_after = Some(
+            state
+                .cooldown
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                + 1,
+        );
+        Err(e)
+    } else {
+        Ok(())
     }
 }
 fn retry_after(value: &str) -> u64 {
