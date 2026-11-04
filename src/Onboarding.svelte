@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   export let busy = false;
   export let cancel: () => void = () => {};
   export let connect: (id: string) => void;
@@ -16,7 +17,7 @@
       Откройте <button
         class="link"
         onclick={() => open("https://developer.spotify.com/dashboard")}
-        >Developer Dashboard ↗</button
+        >Developer Dashboard <Icon name="external" size={12} /></button
       > и создайте приложение либо используйте существующее.
     </li>
     <li>

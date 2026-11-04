@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
   import { art, artist, time, type Playback } from "./lib";
   export let p: Playback | null = null;
   export let position = 0;
@@ -16,7 +17,7 @@
     {#if p?.item && art(p.item)}<img
         src={art(p.item)}
         alt="Обложка"
-      />{:else}<span>~</span>{/if}
+      />{:else}<span><Icon name="music" size={36} /></span>{/if}
   </div>
   <div class="track">
     <strong title={p?.item?.name}
@@ -28,25 +29,26 @@
       <button
         aria-label="Предыдущий"
         disabled={unavailable || denied.skipping_prev}
-        onclick={() => command("previous")}>Ⅰ‹</button
+        onclick={() => command("previous")}><Icon name="previous" /></button
       ><button
         class="play"
         aria-label={p?.is_playing ? "Пауза" : "Воспроизвести"}
         disabled={unavailable ||
           (p?.is_playing ? denied.pausing : denied.resuming)}
         onclick={() => command(p?.is_playing ? "pause" : "play")}
-        >{p?.is_playing ? "Ⅱ" : "▶"}</button
+        ><Icon name={p?.is_playing ? "pause" : "play"} size={22} /></button
       ><button
         aria-label="Следующий"
         disabled={unavailable || denied.skipping_next}
-        onclick={() => command("next")}>›Ⅰ</button
+        onclick={() => command("next")}><Icon name="next" /></button
       ><button
         class="source"
         onclick={() => open(p?.item?.external_urls?.spotify ?? "spotify:")}
-        >Spotify ↗</button
+        >Spotify <Icon name="external" size={11} /></button
       >
     </div>
     <input
+      style={`--progress:${(position / (p?.item?.duration_ms || 1)) * 100}%`}
       class="seek"
       aria-label="Позиция"
       type="range"

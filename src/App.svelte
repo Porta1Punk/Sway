@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Icon from "./Icon.svelte";
+  import { coverAccent } from "./accent";
   import { onMount } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -11,6 +13,7 @@
   import PlaylistPanel from "./PlaylistPanel.svelte";
   import SettingsPanel from "./Settings.svelte";
   import {
+    art,
     progress,
     type Settings,
     type Playback,
@@ -19,6 +22,20 @@
   } from "./lib";
   import { demoPlayback } from "./demo";
 
+  let actualEffect = "plain";
+  let accent = "190, 176, 236";
+  let coverUrl: string | undefined;
+  let coverEpoch = 0;
+  $: {
+    const url = p?.item ? art(p.item) : undefined;
+    if (url !== coverUrl) {
+      coverUrl = url;
+      const epoch = ++coverEpoch;
+      void coverAccent(url).then((c) => {
+        if (epoch === coverEpoch) accent = c;
+      });
+    }
+  }
   let demo = new URLSearchParams(location.search).get("demo") === "1";
   let settings: Settings = {
     client_id: "",
@@ -36,8 +53,13 @@
     commandCount = 0,
     saveCount = 0;
   let errors: Record<string, string> = {};
-let diagnostics:unknown[]=[];let showDiagnostics=false;
-async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagnostics&&isTauri())diagnostics=await invoke("get_diagnostics");}
+  let diagnostics: unknown[] = [];
+  let showDiagnostics = false;
+  async function diagnosticDetails() {
+    showDiagnostics = !showDiagnostics;
+    if (showDiagnostics && isTauri())
+      diagnostics = await invoke("get_diagnostics");
+  }
   $: error = Object.values(errors).filter(Boolean).join(" · ");
   $: saving = saveCount > 0;
   function clearError(key: string) {
@@ -124,8 +146,8 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
       await attempt(() =>
         getCurrentWindow().setSize(
           new LogicalSize(
-            expanded || !connected ? 420 : 378,
-            expanded || !connected ? 500 : 132,
+            expanded || !(demo || settings.client_id) ? 448 : 420,
+            expanded || !(demo || settings.client_id) ? 600 : 188,
           ),
         ),
       );
@@ -227,12 +249,17 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
     try {
       await commands.enqueue(async () => {
         if (!alive || !connected) throw new Error("Аккаунт отключён");
-        await invoke("spotify", { action, arg:p?.device?.id?{...(arg as object??{}),device_id:p.device.id}:arg });
+        await invoke("spotify", {
+          action,
+          arg: p?.device?.id
+            ? { ...((arg as object) ?? {}), device_id: p.device.id }
+            : arg,
+        });
       });
       clearError("command");
       return true;
     } catch (e) {
-      if(p?.device)volume=p.device.volume_percent;
+      if (p?.device) volume = p.device.volume_percent;
       report(e, "command");
       return false;
     } finally {
@@ -251,6 +278,10 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
   async function save(patch: Partial<Settings>) {
     if (demo) {
       settings = { ...settings, ...patch };
+      if (patch.effect && isTauri())
+        actualEffect = await invoke<string>("preview_effect", {
+          effect: patch.effect,
+        });
       return;
     }
     saveCount++;
@@ -259,6 +290,7 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
         acceptSettings(
           await invoke<Settings>("save_settings", { value: patch }),
         );
+        actualEffect = await invoke<string>("get_effect_status");
       });
       clearError("settings");
     } catch (e) {
@@ -333,6 +365,7 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
           if (alive) unlisten.push(off);
           else off();
         }
+        actualEffect = await invoke<string>("get_effect_status");
         const value = await attempt(() => invoke<Settings>("get_settings"));
         if (value && alive) acceptSettings(value);
       }
@@ -370,7 +403,8 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
 </script>
 
 <main
-  style={`--opacity:${settings.opacity}`}
+  style={`--opacity:${settings.opacity};--accent:${accent};--cover-color:rgb(${accent})`}
+  class:plain={actualEffect === "plain"}
   class:compact={!expanded && connected}
 >
   <header>
@@ -382,14 +416,17 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
           void getCurrentWindow().startDragging();
       }}>SWAY <span class="muted">{demo ? "DEMO MODE" : "·"}</span></span
     >
-    <nav><button title="Диагностика Spotify" onclick={diagnosticDetails}>ⓘ</button>
+    <nav>
+      <button title="Диагностика Spotify" onclick={diagnosticDetails}
+        ><Icon name="info" size={15} /></button
+      >
       <button
         class:active={settings.pinned}
         title="Поверх всех окон"
         disabled={saving || authBusy}
         onclick={async () => {
           await save({ pinned: !settings.pinned });
-        }}>♧</button
+        }}><Icon name={settings.pinned ? "pin" : "pinOff"} size={16} /></button
       ><button
         title={expanded ? "Свернуть до мини" : "Развернуть"}
         onclick={async () => {
@@ -397,19 +434,22 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
           localStorage.setItem("sway-expanded", String(expanded));
           await resize();
           if (expanded) await switchTab(tab);
-        }}>{expanded ? "−" : "＋"}</button
+        }}><Icon name={expanded ? "collapse" : "expand"} size={17} /></button
       ><button
         title="Скрыть в tray"
         onclick={() => {
           if (isTauri()) void getCurrentWindow().hide();
-        }}>×</button
+        }}><Icon name="close" size={16} /></button
       >
     </nav>
   </header>
   {#if error}<div class="error" role="alert">
       {error}{cooldown ? ` · Повтор через ${cooldown} с` : ""}
     </div>{/if}
-  {#if showDiagnostics}<section class="diagnostics"><strong>Безопасная диагностика</strong><pre>{JSON.stringify(diagnostics,null,2)}</pre></section>{/if}
+  {#if showDiagnostics}<section class="diagnostics">
+      <strong>Безопасная диагностика</strong>
+      <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
+    </section>{/if}
   {#if ready && !connected}<Onboarding
       busy={authBusy}
       {connect}
@@ -431,7 +471,7 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
             p.device.is_restricted ||
             p?.actions?.disallows?.toggling_shuffle}
           onclick={() => command("shuffle", { value: !p?.shuffle_state })}
-          >⤨ Shuffle</button
+          ><Icon name="shuffle" size={16} /> Shuffle</button
         ><button
           disabled={busy ||
             !p?.device ||
@@ -446,7 +486,12 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
                   : p?.repeat_state === "context"
                     ? "track"
                     : "off",
-            })}>↻ {p?.repeat_state ?? "off"}</button
+            })}
+          ><Icon
+            name={p?.repeat_state === "track" ? "repeat1" : "repeat"}
+            size={16}
+          />
+          {p?.repeat_state ?? "off"}</button
         ><input
           aria-label="Громкость"
           title="Громкость устройства"
@@ -457,20 +502,26 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
           disabled={busy ||
             !p?.device?.supports_volume ||
             p.device.is_restricted}
-          onchange={() => command("volume", { value: +volume })}
+          onchange={async (e) => {
+            const slider = e.currentTarget;
+            const ok = await command("volume", { value: +slider.value });
+            if (!ok) slider.value = String(p?.device?.volume_percent ?? volume);
+          }}
         />
       </div>
       <div class="tabs">
         <button
           class:active={tab === "queue"}
-          onclick={() => switchTab("queue")}>Очередь</button
+          onclick={() => switchTab("queue")}
+          ><Icon name="queue" size={16} /> Очередь</button
         ><button
           class:active={tab === "playlists"}
-          onclick={() => switchTab("playlists")}>Плейлисты</button
+          onclick={() => switchTab("playlists")}
+          ><Icon name="playlists" size={16} /> Плейлисты</button
         ><button
           class:active={tab === "settings"}
           onclick={() => switchTab("settings")}
-          aria-label="Настройки">⚙</button
+          aria-label="Настройки"><Icon name="settings" size={17} /></button
         >
       </div>
       <div class="content">
@@ -504,6 +555,7 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
             {open}
           />{:else}<SettingsPanel
             value={settings}
+            {actualEffect}
             {save}
             busy={saving || authBusy}
             {disconnect}
@@ -511,8 +563,8 @@ async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagn
       </div>
       <footer>
         <span class:online={!!p?.device}
-          >{busy
-            ? "Соединение…"
+          >{busy || loading.playback
+            ? "Обновление…"
             : demo
               ? "Demo Mode · вымышленные данные"
               : stale

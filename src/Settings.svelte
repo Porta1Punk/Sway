@@ -3,6 +3,7 @@
   export let value: Settings;
   export let save: (patch: Partial<Settings>) => void | Promise<void>;
   export let busy = false;
+  export let actualEffect = "";
   $: draft = { ...value };
   async function persist(patch: Partial<Settings>) {
     try {
@@ -16,6 +17,9 @@
 
 <section class="settings">
   <h2>Под вас</h2>
+  {#if actualEffect === "plain" && value.effect !== "plain"}<p class="hint">
+      Размытие недоступно · используется обычный фон.
+    </p>{/if}
   <label
     ><input
       type="checkbox"

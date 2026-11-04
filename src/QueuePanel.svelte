@@ -1,4 +1,5 @@
 ﻿<script lang="ts">
+  import Icon from "./Icon.svelte";
   import { art, artist, type Item } from "./lib";
   export let items: Item[] = [];
   export let busy = false;
@@ -13,9 +14,10 @@
 
 <div class="paneltools">
   <small>{readonly ? "СОДЕРЖИМОЕ ПЛЕЙЛИСТА" : "ДАЛЕЕ ПО ПОРЯДКУ"}</small><button
+    class:loading={busy}
     disabled={busy}
     onclick={refresh}
-    aria-label="Обновить очередь">↻</button
+    aria-label="Обновить очередь"><Icon name="refresh" size={16} /></button
   >
 </div>
 {#if !readonly}<form
@@ -35,7 +37,7 @@
       bind:value={uri}
       placeholder="Ссылка или Spotify track URI"
     /><button disabled={busy || !uri} title="Добавить в конец очереди"
-      >＋</button
+      ><Icon name="plus" /></button
     >
   </form>{/if}
 <div class="list">
@@ -52,9 +54,11 @@
       <button
         aria-label="Открыть трек в Spotify"
         onclick={() => open(item.external_urls?.spotify ?? "spotify:")}
-        >↗</button
+        ><Icon name="external" size={15} /></button
       >
-    </div>{:else}<p class="empty">Очередь пуста или ещё не загружена.</p>{/each}
+    </div>{:else}<p class="empty">
+      {busy ? "Загружаем очередь…" : "Очередь пуста или ещё не загружена."}
+    </p>{/each}
 </div>
 
 {#if readonly && more}<button disabled={busy} onclick={loadMore}

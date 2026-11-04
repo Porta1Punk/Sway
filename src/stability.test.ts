@@ -3,6 +3,7 @@ import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import { demoPlayback } from "./demo";
 const ipc = vi.hoisted(() => ({
   invoke: vi.fn(),
+  resize: vi.fn(),
   handlers: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -11,7 +12,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
-    setSize: vi.fn(),
+    setSize: ipc.resize,
     isVisible: async () => true,
     hide: vi.fn(),
   }),
@@ -41,8 +42,32 @@ function deferred<T>() {
 }
 beforeEach(() => {
   ipc.invoke.mockReset();
+  ipc.resize.mockClear();
   ipc.handlers.clear();
   localStorage.clear();
+});
+it("restores compact native size immediately after loading account settings", async () => {
+  localStorage.setItem("sway-expanded", "false");
+  ipc.invoke.mockImplementation(async (c, a) => standard(c, a));
+  render(App);
+  await waitFor(() =>
+    expect(ipc.resize).toHaveBeenCalledWith(
+      expect.objectContaining({ width: 420, height: 188 }),
+    ),
+  );
+});
+it("returns failed volume changes to the confirmed value", async () => {
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "volume")
+      throw { message: "Spotify отклонил запрос (HTTP 400)" };
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  const slider = screen.getByRole("slider", { name: "Громкость" });
+  await fireEvent.change(slider, { target: { value: "80" } });
+  await waitFor(() => expect(slider).toHaveValue("45"));
+  expect(screen.getByRole("alert")).toHaveTextContent("HTTP 400");
 });
 afterEach(() => {
   history.replaceState({}, "", "/");

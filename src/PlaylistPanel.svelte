@@ -1,4 +1,5 @@
 ﻿<script lang="ts">
+  import Icon from "./Icon.svelte";
   import type { Playlist } from "./lib";
   export let items: Playlist[] = [];
   export let busy = false;
@@ -26,14 +27,15 @@
       <button
         disabled={busy || !p.id}
         title="Содержимое плейлиста"
-        onclick={() => inspect(p.id!)}>≡</button
+        onclick={() => inspect(p.id!)}><Icon name="queue" size={16} /></button
       ><button
         disabled={busy}
         aria-label={"Включить " + p.name}
-        onclick={() => play(p.uri)}>▶</button
+        onclick={() => play(p.uri)}><Icon name="play" size={17} /></button
       ><button
         aria-label="Открыть плейлист"
-        onclick={() => open(p.external_urls.spotify)}>↗</button
+        onclick={() => open(p.external_urls.spotify)}
+        ><Icon name="external" size={15} /></button
       >
     </div>{:else}<p class="empty">
       Плейлисты не найдены.

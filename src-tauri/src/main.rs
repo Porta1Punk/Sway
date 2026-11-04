@@ -11,6 +11,7 @@ use tauri::{
     Emitter, Manager, State,
 };
 struct Backend {
+    effect_status: std::sync::Mutex<String>,
     auth_cancel: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     client: Client,
     settings: std::sync::Mutex<settings::Settings>,
@@ -25,18 +26,43 @@ fn lock_settings(s: &Backend) -> Result<settings::Settings, String> {
 fn get_settings(state: State<Backend>) -> Result<settings::Settings, String> {
     lock_settings(&state)
 }
-fn effects(w: &tauri::WebviewWindow, e: &str) {
+fn effects(w: &tauri::WebviewWindow, e: &str) -> String {
     let _ = window_vibrancy::clear_acrylic(w);
     let _ = window_vibrancy::clear_mica(w);
-    match e {
-        "acrylic" => {
-            let _ = window_vibrancy::apply_acrylic(w, Some((20, 23, 29, 190)));
-        }
-        "mica" => {
-            let _ = window_vibrancy::apply_mica(w, Some(true));
-        }
-        _ => {}
+    let result = match e {
+        "acrylic" => window_vibrancy::apply_acrylic(w, Some((15, 20, 30, 100))),
+        "mica" => window_vibrancy::apply_mica(w, Some(true)),
+        _ => return "plain".into(),
+    };
+    if result.is_ok() {
+        e.into()
+    } else {
+        let _ = window_vibrancy::clear_acrylic(w);
+        let _ = window_vibrancy::clear_mica(w);
+        "plain".into()
     }
+}
+#[tauri::command]
+fn get_effect_status(state: State<Backend>) -> String {
+    state
+        .effect_status
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "plain".into())
+}
+#[tauri::command]
+fn preview_effect(
+    app: tauri::AppHandle,
+    state: State<Backend>,
+    effect: String,
+) -> Result<String, String> {
+    if !["plain", "acrylic", "mica"].contains(&effect.as_str()) {
+        return Err("Некорректный эффект".into());
+    }
+    let w = app.get_webview_window("main").ok_or("Нет окна")?;
+    let actual = effects(&w, &effect);
+    *state.effect_status.lock().map_err(|_| "Ошибка эффекта")? = actual.clone();
+    Ok(actual)
 }
 fn apply_settings(
     app: &tauri::AppHandle,
@@ -61,7 +87,11 @@ fn update_settings<F: FnOnce(&settings::Settings) -> Result<settings::Settings, 
         |value| settings::save(app, value),
     )?;
     if effect_changed {
-        effects(&w, &next.effect);
+        let actual = effects(&w, &next.effect);
+        if let Ok(mut status) = state.effect_status.lock() {
+            *status = actual.clone();
+        }
+        let _ = app.emit("effect-status", actual);
     }
     let _ = app.emit("settings-changed", &next);
     Ok(next)
@@ -239,7 +269,7 @@ fn main() {
             let s = settings::load(app.handle());
             let w = app.get_webview_window("main").ok_or("Нет окна")?;
             w.set_always_on_top(s.pinned)?;
-            effects(&w, &s.effect);
+            let actual_effect = effects(&w, &s.effect);
             if w.current_monitor()?.is_none() {
                 w.center()?;
             }
@@ -247,6 +277,7 @@ fn main() {
                 w.hide()?;
             }
             app.manage(Backend {
+                effect_status: std::sync::Mutex::new(actual_effect),
                 client: Client::default(),
                 settings: std::sync::Mutex::new(s),
                 auth_cancel: std::sync::Mutex::new(None),
@@ -319,6 +350,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_settings,
+            get_effect_status,
+            preview_effect,
             save_settings,
             login,
             cancel_login,
