@@ -36,6 +36,8 @@
     commandCount = 0,
     saveCount = 0;
   let errors: Record<string, string> = {};
+let diagnostics:unknown[]=[];let showDiagnostics=false;
+async function diagnosticDetails(){showDiagnostics=!showDiagnostics;if(showDiagnostics&&isTauri())diagnostics=await invoke("get_diagnostics");}
   $: error = Object.values(errors).filter(Boolean).join(" · ");
   $: saving = saveCount > 0;
   function clearError(key: string) {
@@ -225,11 +227,12 @@
     try {
       await commands.enqueue(async () => {
         if (!alive || !connected) throw new Error("Аккаунт отключён");
-        await invoke("spotify", { action, arg });
+        await invoke("spotify", { action, arg:p?.device?.id?{...(arg as object??{}),device_id:p.device.id}:arg });
       });
       clearError("command");
       return true;
     } catch (e) {
+      if(p?.device)volume=p.device.volume_percent;
       report(e, "command");
       return false;
     } finally {
@@ -379,7 +382,7 @@
           void getCurrentWindow().startDragging();
       }}>SWAY <span class="muted">{demo ? "DEMO MODE" : "·"}</span></span
     >
-    <nav>
+    <nav><button title="Диагностика Spotify" onclick={diagnosticDetails}>ⓘ</button>
       <button
         class:active={settings.pinned}
         title="Поверх всех окон"
@@ -406,6 +409,7 @@
   {#if error}<div class="error" role="alert">
       {error}{cooldown ? ` · Повтор через ${cooldown} с` : ""}
     </div>{/if}
+  {#if showDiagnostics}<section class="diagnostics"><strong>Безопасная диагностика</strong><pre>{JSON.stringify(diagnostics,null,2)}</pre></section>{/if}
   {#if ready && !connected}<Onboarding
       busy={authBusy}
       {connect}

@@ -15,6 +15,7 @@ export interface Playback {
   shuffle_state: boolean;
   repeat_state: string;
   device?: {
+    id?:string;
     name: string;
     is_restricted: boolean;
     supports_volume: boolean;

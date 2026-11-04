@@ -1,4 +1,116 @@
 use super::*;
+#[tokio::test]
+async fn bodyless_reqwest_reproduces_411_and_all_commands_send_explicit_length() {
+    let (url, log, server) = mock(vec![(
+        411,
+        "",
+        r#"{"error":{"status":411,"message":"Length Required"}}"#,
+    )])
+    .await;
+    reqwest::Client::new().put(&url).send().await.unwrap();
+    server.await.unwrap();
+    assert!(!log.lock().unwrap()[0]
+        .to_lowercase()
+        .contains("content-length:"));
+    for (action, arg, method, path) in [
+        ("play", serde_json::json!({}), "PUT", "/me/player/play"),
+        ("pause", serde_json::json!({}), "PUT", "/me/player/pause"),
+        ("next", serde_json::json!({}), "POST", "/me/player/next"),
+        (
+            "previous",
+            serde_json::json!({}),
+            "POST",
+            "/me/player/previous",
+        ),
+        (
+            "seek",
+            serde_json::json!({"value":1234}),
+            "PUT",
+            "/me/player/seek?position_ms=1234",
+        ),
+        (
+            "volume",
+            serde_json::json!({"value":42}),
+            "PUT",
+            "/me/player/volume?volume_percent=42",
+        ),
+        (
+            "shuffle",
+            serde_json::json!({"value":true}),
+            "PUT",
+            "/me/player/shuffle?state=true",
+        ),
+        (
+            "repeat",
+            serde_json::json!({"value":"track"}),
+            "PUT",
+            "/me/player/repeat?state=track",
+        ),
+        (
+            "playlist_play",
+            serde_json::json!({"uri":"spotify:playlist:1234567890123456789012"}),
+            "PUT",
+            "/me/player/play",
+        ),
+    ] {
+        for status in [204, 400, 401, 403, 404, 429, 503] {
+            let responses = if status == 401 {
+                vec![
+                    (401, "", "{}"),
+                    (200, "", r#"{"access_token":"new","expires_in":3600}"#),
+                    (401, "", "{}"),
+                ]
+            } else {
+                vec![(
+                    status,
+                    "Retry-After: 5\r\n",
+                    if status == 204 {
+                        ""
+                    } else {
+                        r#"{"error":{"status":400,"message":"Invalid request"}}"#
+                    },
+                )]
+            };
+            let (url, log, server) = mock(responses).await;
+            let c = authenticated(&url);
+            let (m, p, b) = crate::commands::build(action, &arg).unwrap();
+            assert_eq!(m.as_str(), method);
+            assert_eq!(p, path);
+            let result = c.request("fixture", m, &p, b).await;
+            assert_eq!(result.is_ok(), status == 204);
+            if let Err(e) = result {
+                assert_eq!(e.diagnostic.unwrap().status, Some(status));
+            }
+            server.await.unwrap();
+            let requests = log.lock().unwrap();
+            let first = requests[0].to_lowercase();
+            assert!(first.starts_with(&format!("{} {}", method.to_lowercase(), path)));
+            if action == "playlist_play" {
+                assert!(first.contains("content-type: application/json"));
+                assert!(first.contains("context_uri"));
+            } else {
+                assert!(first.contains("content-length: 0"));
+            }
+        }
+    }
+}
+#[test]
+fn safe_diagnostics_do_not_echo_secrets() {
+    let c = Client::default();
+    let d = c.trace(
+        &reqwest::Method::PUT,
+        "/me/player/play?device_id=private-device",
+        Some(403),
+        br#"{"error":{"message":"Bearer secret-refresh","reason":"secret-access"}}"#,
+        None,
+    );
+    let text = serde_json::to_string(&d).unwrap();
+    assert!(!text.contains("secret"));
+    assert!(!text.contains("private-device"));
+    assert!(d.device_selected);
+    assert_eq!(map_error(400, false, 0).kind, "request");
+    assert_eq!(map_error(503, false, 0).kind, "server");
+}
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Clone)]

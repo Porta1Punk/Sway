@@ -2,7 +2,8 @@
 mod auth;
 mod settings;
 mod spotify_client;
-use serde_json::{json, Value};
+use serde_json::Value;
+mod commands;
 use spotify_client::{ApiError, Client};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -199,79 +200,7 @@ async fn spotify(
             )
             .await;
     }
-    let (method, path, body) = match action.as_str() {
-        "playback" => (
-            "GET",
-            "/me/player?additional_types=track,episode".into(),
-            None,
-        ),
-        "queue" => ("GET", "/me/player/queue".into(), None),
-        "playlists" => (
-            "GET",
-            format!(
-                "/me/playlists?limit=20&offset={}",
-                a["offset"].as_u64().unwrap_or(0)
-            ),
-            None,
-        ),
-        "play" => ("PUT", "/me/player/play".into(), None),
-        "pause" => ("PUT", "/me/player/pause".into(), None),
-        "next" => ("POST", "/me/player/next".into(), None),
-        "previous" => ("POST", "/me/player/previous".into(), None),
-        "seek" => (
-            "PUT",
-            format!(
-                "/me/player/seek?position_ms={}",
-                a["value"]
-                    .as_u64()
-                    .ok_or_else(|| ApiError::new("input", "Некорректная позиция"))?
-            ),
-            None,
-        ),
-        "volume" => (
-            "PUT",
-            format!(
-                "/me/player/volume?volume_percent={}",
-                a["value"].as_u64().unwrap_or(0).min(100)
-            ),
-            None,
-        ),
-        "shuffle" => (
-            "PUT",
-            format!(
-                "/me/player/shuffle?state={}",
-                a["value"].as_bool().unwrap_or(false)
-            ),
-            None,
-        ),
-        "repeat" => {
-            let v = a["value"].as_str().unwrap_or("off");
-            if !["off", "track", "context"].contains(&v) {
-                return Err(ApiError::new("input", "Некорректный repeat"));
-            }
-            ("PUT", format!("/me/player/repeat?state={v}"), None)
-        }
-        "enqueue" => {
-            let uri = spotify_client::track_uri(a["uri"].as_str().unwrap_or(""))?;
-            let q: String = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("uri", &uri)
-                .finish();
-            ("POST", format!("/me/player/queue?{q}"), None)
-        }
-        "playlist_play" => {
-            let uri = a["uri"].as_str().unwrap_or("");
-            let v = uri.strip_prefix("spotify:playlist:").unwrap_or("");
-            if v.len() != 22 || !v.bytes().all(|c| c.is_ascii_alphanumeric()) {
-                return Err(ApiError::new("input", "Некорректный playlist URI"));
-            }
-            (
-                "PUT",
-                "/me/player/play".into(),
-                Some(json!({"context_uri":uri})),
-            )
-        }
-        _ => return Err(ApiError::new("input", "Неизвестная команда")),
-    };
+    let (method, path, body) = commands::build(&action, &a)?;
     let session = state.client.session.lock().await;
     let epoch = session.generation;
     let id = lock_settings(&state)?.client_id;
@@ -281,14 +210,7 @@ async fn spotify(
     }
     state
         .client
-        .request_in_session(
-            epoch,
-            &id,
-            reqwest::Method::from_bytes(method.as_bytes())
-                .map_err(|_| ApiError::new("input", "Метод"))?,
-            &path,
-            body,
-        )
+        .request_in_session(epoch, &id, method, &path, body)
         .await
 }
 #[tauri::command]
@@ -301,6 +223,10 @@ fn open_link(url: String) -> Result<(), String> {
         return Err("Ссылка не разрешена".into());
     }
     open::that(url).map_err(|_| "Не удалось открыть ссылку".into())
+}
+#[tauri::command]
+fn get_diagnostics(state: State<Backend>) -> Vec<spotify_client::Diagnostic> {
+    state.client.diagnostics()
 }
 fn main() {
     tauri::Builder::default()
@@ -398,6 +324,7 @@ fn main() {
             cancel_login,
             disconnect,
             spotify,
+            get_diagnostics,
             open_link
         ])
         .run(tauri::generate_context!())

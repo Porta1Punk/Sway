@@ -9,6 +9,18 @@ pub struct ApiError {
     pub kind: String,
     pub message: String,
     pub retry_after: Option<u64>,
+    pub diagnostic: Option<Diagnostic>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Diagnostic {
+    pub action: String,
+    pub method: String,
+    pub endpoint: String,
+    pub status: Option<u16>,
+    pub code: Option<String>,
+    pub spotify_message: Option<String>,
+    pub retry_after: Option<u64>,
+    pub device_selected: bool,
 }
 impl ApiError {
     pub fn new(kind: &str, message: &str) -> Self {
@@ -16,6 +28,7 @@ impl ApiError {
             kind: kind.into(),
             message: message.into(),
             retry_after: None,
+            diagnostic: None,
         }
     }
 }
@@ -26,6 +39,14 @@ impl From<String> for ApiError {
 }
 pub fn map_error(status: u16, quota: bool, wait: u64) -> ApiError {
     let (k, m) = match status {
+        400 => (
+            "request",
+            "Spotify отклонил параметры или состояние воспроизведения",
+        ),
+        411 => (
+            "request",
+            "Spotify требует Content-Length для команды (HTTP 411)",
+        ),
         401 => ("auth", "Войдите в Spotify заново"),
         403 => (
             "forbidden",
@@ -34,7 +55,8 @@ pub fn map_error(status: u16, quota: bool, wait: u64) -> ApiError {
         404 => ("device", "Откройте Spotify и начните воспроизведение"),
         429 if quota => ("quota", "Квота Spotify исчерпана"),
         429 => ("rate", "Лимит Spotify: запросы временно приостановлены"),
-        _ => ("network", "Spotify временно недоступен"),
+        500..=599 => ("server", "Ошибка сервера Spotify"),
+        _ => ("http", "Неожиданный HTTP-ответ Spotify"),
     };
     let mut e = ApiError::new(k, m);
     if status == 429 {
@@ -43,6 +65,7 @@ pub fn map_error(status: u16, quota: bool, wait: u64) -> ApiError {
     e
 }
 pub struct Client {
+    diagnostics: std::sync::Mutex<Vec<Diagnostic>>,
     pub http: reqwest::Client,
     pub session: tokio::sync::Mutex<Session>,
     api_base: String,
@@ -77,6 +100,7 @@ impl TokenStore for WindowsStore {
 impl Default for Client {
     fn default() -> Self {
         Self {
+            diagnostics: std::sync::Mutex::new(Vec::new()),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
@@ -148,6 +172,82 @@ impl Session {
     }
 }
 impl Client {
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        self.diagnostics
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+    fn trace(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        status: Option<u16>,
+        raw: &[u8],
+        retry: Option<u64>,
+    ) -> Diagnostic {
+        let endpoint = path.split('?').next().unwrap_or("");
+        let endpoint = if endpoint.starts_with("/playlists/") {
+            "/playlists/:id/items"
+        } else {
+            endpoint
+        };
+        let parsed: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
+        let reason = parsed["error"]["reason"]
+            .as_str()
+            .or_else(|| parsed["error"].as_str());
+        let code = reason
+            .filter(|s| {
+                [
+                    "NO_ACTIVE_DEVICE",
+                    "PREMIUM_REQUIRED",
+                    "RESTRICTION_VIOLATED",
+                    "QUOTA_EXCEEDED",
+                    "UNKNOWN",
+                    "DEVICE_NOT_CONTROLLABLE",
+                ]
+                .contains(s)
+            })
+            .map(str::to_owned);
+        let message = parsed["error"]["message"]
+            .as_str()
+            .filter(|s| {
+                [
+                    "Player command failed: No active device found",
+                    "Player command failed: Restriction violated",
+                    "Permissions missing",
+                    "Insufficient client scope",
+                    "Premium required",
+                    "Invalid request",
+                    "Device not found",
+                ]
+                .contains(s)
+            })
+            .map(str::to_owned);
+        let d = Diagnostic {
+            action: endpoint.rsplit('/').next().unwrap_or("playback").into(),
+            method: method.to_string(),
+            endpoint: endpoint.into(),
+            status,
+            code,
+            spotify_message: message,
+            retry_after: retry,
+            device_selected: url::form_urlencoded::parse(
+                path.split_once('?')
+                    .map(|(_, q)| q)
+                    .unwrap_or("")
+                    .as_bytes(),
+            )
+            .any(|(k, _)| k == "device_id"),
+        };
+        if let Ok(mut rows) = self.diagnostics.lock() {
+            if rows.len() >= 32 {
+                rows.remove(0);
+            }
+            rows.push(d.clone());
+        }
+        d
+    }
     async fn refresh(&self, state: &mut Session, id: &str) -> Result<(), ApiError> {
         let refresh = self.store.read()?;
         let r = self
@@ -232,15 +332,33 @@ impl Client {
                 .bearer_auth(&token);
             if let Some(ref b) = body {
                 request = request.json(b);
+            } else if method == reqwest::Method::PUT || method == reqwest::Method::POST {
+                // Spotify's edge may reject bodyless mutations with 411 unless length is explicit.
+                request = request
+                    .header(reqwest::header::CONTENT_LENGTH, "0")
+                    .body(Vec::new());
             }
             // No session lock during ordinary Spotify HTTP, including response bodies.
             let response = request.send().await;
             let response = match response {
                 Ok(r) => r,
-                Err(_) => {
+                Err(err) => {
                     let state = self.session.lock().await;
                     check_epoch(&state, epoch)?;
-                    return Err(ApiError::new("network", "Нет связи с Spotify"));
+                    let mut error = ApiError::new(
+                        if err.is_timeout() {
+                            "timeout"
+                        } else {
+                            "network"
+                        },
+                        if err.is_timeout() {
+                            "Истекло время запроса Spotify"
+                        } else {
+                            "Нет связи с Spotify"
+                        },
+                    );
+                    error.diagnostic = Some(self.trace(&method, path, None, &[], None));
+                    return Err(error);
                 }
             };
             let status = response.status().as_u16();
@@ -249,15 +367,28 @@ impl Client {
             let mut state = self.session.lock().await;
             check_epoch(&state, epoch)?;
             let bytes = bytes.map_err(|_| ApiError::new("network", "Ошибка чтения ответа"))?;
+            let retry = headers
+                .get("retry-after")
+                .and_then(|h| h.to_str().ok())
+                .map(retry_after);
+            let diagnostic = self.trace(&method, path, Some(status), &bytes, retry);
             if status == 429 {
-                return Err(state.limited(&headers, &String::from_utf8_lossy(&bytes)));
+                let mut e = state.limited(&headers, &String::from_utf8_lossy(&bytes));
+                e.diagnostic = Some(diagnostic);
+                return Err(e);
             }
             if status == 401 && attempt == 0 {
                 rejected = Some(version);
                 continue;
             }
             if status >= 400 {
-                return Err(map_error(status, false, 0));
+                let mut e = map_error(status, false, 0);
+                e.message = format!("{} (HTTP {status})", e.message);
+                if let Some(ref msg) = diagnostic.spotify_message {
+                    e.message = format!("{} · {msg}", e.message);
+                }
+                e.diagnostic = Some(diagnostic);
+                return Err(e);
             }
             if status == 204 || bytes.is_empty() {
                 return Ok(Value::Null);
