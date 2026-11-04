@@ -1,40 +1,57 @@
-# Spotify control: диагностика и границы исправления
+# Spotify: подтверждённый дефект ответов и ручная диагностика
 
-## Что установлено
+Обновлено 4 ноября 2026, PR #1, база этого этапа 389fe43.
 
-Пользователь подтвердил, что чтения работают, а команды массово показывают «Spotify временно недоступен». В 3e0b4fc map_error действительно сводил HTTP 400, 411 и многие другие статусы к network-сообщению. Это доказанный дефект диагностики, но по старому сообщению нельзя восстановить реальный статус Spotify.
+## Ложная ошибка после применённой команды
 
-Wire-тест с установленным reqwest воспроизвёл отсутствие Content-Length в прежнем bodyless PUT. Spotify edge может отклонить такие мутации с 411 Length Required. Все PUT/POST без JSON теперь явно отправляют Content-Length: 0; playlist context использует application/json с корректной длиной. Это наиболее обоснованная общая причина отказа всех мутаций при рабочих GET, **но реальный HTTP 411 пользовательской сессии пока не зафиксирован**. Не следует считать гипотезу доказанным инцидентом на стороне Spotify.
+В прежнем Client каждый непустой успешный HTTP body проходил serde_json::from_slice, включая PUT/POST управления. Ответ 200 с текстом OK/пробелами/HTML давал response error уже после применения действия. Это воспроизведено loopback HTTP-тестом; пустой 204 также проверен. Точное тело ответа пользовательской сессии не получено, поэтому нельзя утверждать, какой именно не-JSON body вернул её endpoint. Дефект кода и его соответствие описанному симптому подтверждены.
 
-На этой машине найдена настроенная сессия. Release-приложение успешно сделало реальные GET playback с ответом **204**. Активного воспроизведения/устройства в этот момент не было, поэтому мутации не выполнялись, чужое воспроизведение не запускалось и E2E-команды не объявляются исправленными окончательно.
+Теперь GET и mutation обрабатываются раздельно. Управляющий 2xx — ACK по статусу: тело не читается и не декодируется. Сохраняются action, method, endpoint, status и проверка session generation. GET остаётся строго проверяемым JSON/shape; 204/пустой ответ означает null. Отдельный тест удерживает body после headers: ACK возвращается до его освобождения. HTTP 4xx/5xx по-прежнему читаются для безопасной классификации.
 
-## Проверенные контракты
+UI хранит успешность команды отдельно от последующего GET. Например command:pause успешно завершилась, затем playback вернул неверную схему: кнопка остаётся на подтверждённой паузе, ошибка подписана playback. История ⓘ позволяет различить первичную команду, playback и queue.
 
-| Action | Метод и endpoint | Данные |
+Предыдущая гипотеза о скрытом 411 относилась к более раннему отказу. Wire-тест подтверждает необходимость Content-Length: 0 для bodyless запросов, исправление сохранено. **Она не объясняет новый подтверждённый пользователем случай, когда действие фактически выполнено.**
+
+## Настоящий HTTP 403 — отдельный отказ
+
+Причина реального 403 при быстром Pause/Play пока не установлена: нет безопасного trace конкретного отказа. Возможны restrictions устройства/состояния, scopes, Premium или Dev Mode, но это варианты расследования, а не диагноз. Spotify отмечает, что порядок применения нескольких Player API вызовов не гарантируется. Sway сериализует ACK команд и использует явные play/pause, не повторяет 403 и не объявляет его успехом. Тесты проверяют RESTRICTION_VIOLATED, статус 403, rollback и отсутствие бесконечного retry. API ACK ещё не гарантирует, что следующий GET уже отразил действие.
+
+## Контракты
+
+| Action | Метод / endpoint | Данные |
 | --- | --- | --- |
 | play / pause | PUT /me/player/play, /pause | Пустое тело, Content-Length: 0 |
-| next / previous | POST /me/player/next, /previous | Пустое тело, Content-Length: 0 |
-| seek | PUT /me/player/seek | position_ms, без JSON |
-| volume | PUT /me/player/volume | volume_percent, без JSON |
-| shuffle | PUT /me/player/shuffle | state=true/false, без JSON |
-| repeat | PUT /me/player/repeat | state=off/context/track, без JSON |
-| playlist_play | PUT /me/player/play | JSON context_uri |
+| next / previous | POST /me/player/next, /previous | Пустое тело |
+| seek / volume | PUT /me/player/seek, /volume | position_ms / volume_percent query |
+| shuffle / repeat | PUT /me/player/shuffle, /repeat | state query |
+| playlist | PUT /me/player/play | JSON context_uri |
+| play_now | PUT /me/player/play | JSON uris: [валидный track URI] |
+| enqueue | POST /me/player/queue | Валидный track URI query |
 
-Когда последнее подтверждённое playback содержит device.id, UI передаёт его, backend валидирует и добавляет device_id. Если ID отсутствует, используется документированный Spotify default — текущее активное устройство. Автоматических transfer/play для неактивного устройства нет. При смене устройства может понадобиться обновление playback и повторная ручная команда; неидемпотентные действия автоматически не повторяются, кроме существующего одного auth retry после 401.
+Явный device_id берётся из playback, query и сам ID в диагностике не выводятся. API остаётся источником истины об активном устройстве и поддерживаемых действиях. Никакого private API или имитации перехода по queue position нет. Play Now может заменить context/очередь: первое использование требует подтверждения.
 
-Сверены официальные страницы [play](https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback), [pause](https://developer.spotify.com/documentation/web-api/reference/pause-a-users-playback), [next](https://developer.spotify.com/documentation/web-api/reference/skip-users-playback-to-next-track), [previous](https://developer.spotify.com/documentation/web-api/reference/skip-users-playback-to-previous-track), [seek](https://developer.spotify.com/documentation/web-api/reference/seek-to-position-in-currently-playing-track), [volume](https://developer.spotify.com/documentation/web-api/reference/set-volume-for-users-playback), [shuffle](https://developer.spotify.com/documentation/web-api/reference/toggle-shuffle-for-users-playback), [repeat](https://developer.spotify.com/documentation/web-api/reference/set-repeat-mode-on-users-playback). Scope user-modify-playback-state уже присутствовал; scopes не расширялись.
+## Безопасность и ошибки
 
-## Безопасная диагностика
+Диагностика содержит исходный action (включая play_now), HTTP method, endpoint без query, status, whitelisted reason/message, Retry-After, факт явного выбора устройства. Нет Authorization, access/refresh token, ID устройства, credentials или произвольного сырого response body. Кольца: 32 traces Rust, 32 UI errors, 16 записей latency. GET parse/shape error также прикрепляет trace исходного GET.
 
-Кнопка ⓘ в заголовке открывает последние 32 записи из памяти Rust. Записываются action, метод, endpoint **без query/ID плейлиста**, HTTP status, whitelisted reason/message, Retry-After и флаг явного device_id. URL-параметры, device ID, тела запросов, Authorization, access/refresh token и Client ID не записываются. Неизвестный текст Spotify намеренно не отражается дословно: он может содержать чувствительные строки. Подробности выдаются через get_diagnostics и диагностическое поле ApiError; файлового лога нет, после перезапуска история исчезает.
+400 — запрос/состояние; 401 — один сериализованный refresh/retry; 403 — доступ/restriction без retry; 404 — устройство/ресурс; 429 — общий cooldown; 5xx — сервер; network и timeout отдельны. QUOTA_EXCEEDED даёт минимум 300 секунд и согласованный countdown. Refresh rotation, longest shared cooldown и old-session rejection сохранены и проверены конкурентными HTTP-тестами.
 
-400 — параметры/состояние, 401 — auth, 403 — scopes/Dev Mode/Premium/device restrictions, 404 — device/resource, 411 — длина тела, 429 — общий cooldown, 5xx — сервер Spotify. Сетевая ошибка и timeout отличаются от HTTP-ответа. 204 и пустой успешный body обрабатываются без JSON decode. При отказе volume возвращается к подтверждённому значению; play/shuffle/repeat не меняют подтверждённый playback заранее, seek draft сбрасывается после отправки.
+## Синхронизация и измерения
 
-## Короткая ручная проверка
+Оптимистические play/pause/seek/volume/shuffle/repeat отображаются до ACK, ошибка возвращает подтверждённое состояние. Новая команда инвалидирует старый playback ticket; после ACK immediate GET, без прежних 800 мс. Противоречащий ожидаемому результату GET игнорируется до 4,5 с, затем API снова авторитетен. Это ограниченная eventual-consistency защита, не вечное удержание локального состояния.
 
-1. Откройте новый Sway.exe и Spotify Premium. В Spotify вручную включите трек на нужном устройстве; дождитесь названия и устройства в Sway.
-2. Нажмите Pause, затем Play. Если успешно — по одному проверьте Next/Previous, seek, volume, shuffle/repeat и запуск playlist context. Не делайте быстрых серий при 429.
-3. При ошибке откройте ⓘ после команды. Сообщите action, method, endpoint, status, code, spotify_message, retry_after, device_selected и тип Spotify-устройства. Можно прислать скриншот **этого блока**. Токены, Credential Manager и Client Secret не нужны.
-4. 204 на GET playback означает отсутствие playback, а не ошибку команд. 403 требует проверки allowlist/scopes/Premium/restrictions, 404 — активного устройства, 429 — ожидания countdown. Если всё ещё 400/411/5xx — запись диагностики позволит расследовать конкретный ответ без догадок.
+Playback polling: 2,5 с после активности в фокусе, 5 с при playback, 10 с на паузе, 1,5 с при settling. Проверка часов каждые 500 мс не означает HTTP каждые 500 мс. Скрытое окно не опрашивается; фокус и GSMTC дают debounced hint с минимумом 1 с между такими reads. GSMTC принимает только идентифицированный Spotify Desktop, никогда не чужую/браузерную сессию; данные остаются из Web API. Нет гарантии мгновенных событий удалённого устройства.
 
-Автоматическая матрица проверяет каждый из девяти action с 204/400/401/403/404/429/503, пути, параметры, length/body и JSON context. Сохранены concurrent HTTP, single-flight refresh, rotation, session generations, cooldown и существующие регрессионные тесты. Моки подтверждают кодовые контракты, не гарантируют поддержку действий конкретным Spotify Connect устройством.
+Измерено на mocked Tauri boundary: click→Svelte tick около 3 мс, click→ACK 137 мс, click→matching GET 139 мс при искусственных 120 мс ожидания команды. Отдельный Rust HTTP-тест: ACK около 169 мс при 150 мс до headers и заблокированном body. Это не Premium E2E и не latency реальной сети. Диагностика показывает ui_ms, ack_ms и confirm_ms только при matching GET; отсутствие confirm_ms означает отсутствие измеренного подтверждения.
+
+## Короткая ручная приёмка
+
+1. Запустите свежий release, включите один трек в Spotify Desktop Premium. В ⓘ проверьте GET playback 200 и статус GSMTC. 204 означает отсутствие текущего playback; нельзя считать его проверкой команд.
+2. Один раз Pause, затем Play; Next/Previous, seek, volume, shuffle/repeat. UI должен реагировать сразу, без ложного JSON error. Если действие отказало, откройте ⓘ после toast: сообщите action, method, endpoint, status, safe reason/message, device_selected, ui_ms/ack_ms/confirm_ms. Токены и полный сетевой дамп не нужны.
+3. Быстро чередуйте Pause/Play несколько раз. При 403 запишите точный исходный action и Spotify reason, тип активного устройства, итоговое состояние в Spotify. Не повторяйте тест бесконечно; при 429 дождитесь countdown.
+4. Измените playback в Spotify Desktop, затем на удалённом устройстве. Сравните время до соответствующего GET/изменения кнопки; локальный GSMTC и remote polling оцениваются отдельно.
+5. Нажмите Play у строки очереди: прочитайте предупреждение об изменении context, подтвердите один раз, проверьте текущий трек и новую очередь. Для local/episode/unplayable действие disabled.
+
+На этом этапе реальные мутации Spotify не выполнялись. Ранее реальный GET вернул 204 при отсутствии устройства. Окончательная Premium-приёмка и воспроизведение реального 403 требуют пользователя.
+
+Официальные источники: [Start/Resume Playback](https://developer.spotify.com/documentation/web-api/reference/start-a-users-playback), [Player API](https://developer.spotify.com/documentation/web-api/reference/get-information-about-the-users-current-playback), [Tauri drag regions](https://v2.tauri.app/learn/window-customization/), [GSMTC](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager).
