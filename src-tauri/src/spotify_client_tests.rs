@@ -1,5 +1,41 @@
 use super::*;
 #[tokio::test]
+async fn timeouts_before_headers_and_during_body_are_classified_safely() {
+    for body_phase in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 2048];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            if body_phase {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            wait.await.unwrap();
+        });
+        let mut c = authenticated(&url);
+        c.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let error = c
+            .request("fixture", reqwest::Method::GET, "/me/player/queue", None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "timeout");
+        assert_eq!(
+            error.diagnostic.unwrap().status,
+            if body_phase { Some(200) } else { None }
+        );
+        release.send(()).unwrap();
+        server.await.unwrap();
+    }
+}
+#[tokio::test]
 async fn bodyless_reqwest_reproduces_411_and_all_commands_send_explicit_length() {
     let (url, log, server) = mock(vec![(
         411,
