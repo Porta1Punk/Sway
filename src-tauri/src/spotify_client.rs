@@ -9,7 +9,7 @@ pub struct ApiError {
     pub kind: String,
     pub message: String,
     pub retry_after: Option<u64>,
-    pub diagnostic: Option<Diagnostic>,
+    pub diagnostic: Option<Box<Diagnostic>>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct Diagnostic {
@@ -225,7 +225,13 @@ impl Client {
             })
             .map(str::to_owned);
         let d = Diagnostic {
-            action: endpoint.rsplit('/').next().unwrap_or("playback").into(),
+            action: match endpoint {
+                "/me/player" => "playback",
+                "/me/playlists" => "playlists",
+                "/playlists/:id/items" => "playlist_items",
+                _ => endpoint.rsplit('/').next().unwrap_or("unknown"),
+            }
+            .into(),
             method: method.to_string(),
             endpoint: endpoint.into(),
             status,
@@ -260,7 +266,7 @@ impl Client {
             ])
             .send()
             .await
-            .map_err(|_| ApiError::new("network", "Нет связи с Spotify"))?;
+            .map_err(|e| transport_error(&e))?;
         if !r.status().is_success() {
             if r.status().as_u16() == 429 {
                 let headers = r.headers().clone();
@@ -357,7 +363,7 @@ impl Client {
                             "Нет связи с Spotify"
                         },
                     );
-                    error.diagnostic = Some(self.trace(&method, path, None, &[], None));
+                    error.diagnostic = Some(Box::new(self.trace(&method, path, None, &[], None)));
                     return Err(error);
                 }
             };
@@ -366,7 +372,12 @@ impl Client {
             let bytes = response.bytes().await;
             let mut state = self.session.lock().await;
             check_epoch(&state, epoch)?;
-            let bytes = bytes.map_err(|_| ApiError::new("network", "Ошибка чтения ответа"))?;
+            let bytes = bytes.map_err(|e| {
+                let mut error = transport_error(&e);
+                error.diagnostic =
+                    Some(Box::new(self.trace(&method, path, Some(status), &[], None)));
+                error
+            })?;
             let retry = headers
                 .get("retry-after")
                 .and_then(|h| h.to_str().ok())
@@ -374,7 +385,7 @@ impl Client {
             let diagnostic = self.trace(&method, path, Some(status), &bytes, retry);
             if status == 429 {
                 let mut e = state.limited(&headers, &String::from_utf8_lossy(&bytes));
-                e.diagnostic = Some(diagnostic);
+                e.diagnostic = Some(Box::new(diagnostic));
                 return Err(e);
             }
             if status == 401 && attempt == 0 {
@@ -387,7 +398,7 @@ impl Client {
                 if let Some(ref msg) = diagnostic.spotify_message {
                     e.message = format!("{} · {msg}", e.message);
                 }
-                e.diagnostic = Some(diagnostic);
+                e.diagnostic = Some(Box::new(diagnostic));
                 return Err(e);
             }
             if status == 204 || bytes.is_empty() {
@@ -400,6 +411,16 @@ impl Client {
         }
         Err(ApiError::new("auth", "Повторите вход"))
     }
+}
+fn transport_error(e: &reqwest::Error) -> ApiError {
+    ApiError::new(
+        if e.is_timeout() { "timeout" } else { "network" },
+        if e.is_timeout() {
+            "Истекло время запроса Spotify"
+        } else {
+            "Нет связи с Spotify"
+        },
+    )
 }
 fn check_epoch(state: &Session, epoch: u64) -> Result<(), ApiError> {
     if state.generation != epoch {

@@ -110,6 +110,17 @@ fn safe_diagnostics_do_not_echo_secrets() {
     assert!(d.device_selected);
     assert_eq!(map_error(400, false, 0).kind, "request");
     assert_eq!(map_error(503, false, 0).kind, "server");
+    let missing=c.trace(&reqwest::Method::PUT,"/me/player/pause",Some(404),br#"{"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}}"#,None);
+    assert_eq!(missing.code.as_deref(), Some("NO_ACTIVE_DEVICE"));
+    assert!(!missing.device_selected);
+    assert!(crate::commands::build("unsupported", &serde_json::json!({})).is_err());
+    let (_, path, _) =
+        crate::commands::build("pause", &serde_json::json!({"device_id":"fixture-device"}))
+            .unwrap();
+    assert_eq!(path, "/me/player/pause?device_id=fixture-device");
+    assert!(
+        crate::commands::build("pause", &serde_json::json!({"device_id":"not/a/device"})).is_err()
+    );
 }
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
