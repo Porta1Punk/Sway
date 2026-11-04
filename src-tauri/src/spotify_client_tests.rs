@@ -1,5 +1,45 @@
 use super::*;
 #[tokio::test]
+async fn mutations_acknowledge_non_json_success_but_get_remains_strict() {
+    for status in [200, 202, 204] {
+        for body in [
+            "",
+            "OK",
+            " ",
+            "<html>applied</html>",
+            r#"{"unexpected":"ack"}"#,
+        ] {
+            let (url, _, server) = mock(vec![(status, "", body)]).await;
+            let c = authenticated(&url);
+            assert!(c
+                .request("fixture", reqwest::Method::PUT, "/me/player/pause", None)
+                .await
+                .unwrap()
+                .is_null());
+            server.await.unwrap();
+        }
+    }
+    let(url,_,server)=mock(vec![(200,"","OK"),(403,"",r#"{"error":{"status":403,"reason":"RESTRICTION_VIOLATED","message":"Player command failed: Restriction violated"}}"#)]).await;
+    let c = authenticated(&url);
+    assert_eq!(
+        c.request("fixture", reqwest::Method::GET, "/me/player?x", None)
+            .await
+            .unwrap_err()
+            .kind,
+        "response"
+    );
+    let e = c
+        .request("fixture", reqwest::Method::PUT, "/me/player/pause", None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, "forbidden");
+    assert_eq!(
+        e.diagnostic.unwrap().code.as_deref(),
+        Some("RESTRICTION_VIOLATED")
+    );
+    server.await.unwrap();
+}
+#[tokio::test]
 async fn timeouts_before_headers_and_during_body_are_classified_safely() {
     for body_phase in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

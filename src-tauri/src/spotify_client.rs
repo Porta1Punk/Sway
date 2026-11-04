@@ -369,6 +369,14 @@ impl Client {
             };
             let status = response.status().as_u16();
             let headers = response.headers().clone();
+            // Playback mutations acknowledge application by status, never by a JSON payload.
+            // Do not wait for or decode a response body these endpoints do not promise.
+            if method != reqwest::Method::GET && (200..300).contains(&status) {
+                let state = self.session.lock().await;
+                check_epoch(&state, epoch)?;
+                self.trace(&method, path, Some(status), &[], None);
+                return Ok(Value::Null);
+            }
             let bytes = response.bytes().await;
             let mut state = self.session.lock().await;
             check_epoch(&state, epoch)?;
