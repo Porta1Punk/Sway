@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod auth;
+mod media_signal;
 mod settings;
 mod spotify_client;
 use serde_json::Value;
@@ -27,6 +28,7 @@ fn get_settings(state: State<Backend>) -> Result<settings::Settings, String> {
     lock_settings(&state)
 }
 fn effects(w: &tauri::WebviewWindow, e: &str) -> String {
+    frameless(w);
     let _ = window_vibrancy::clear_acrylic(w);
     let _ = window_vibrancy::clear_mica(w);
     let result = match e {
@@ -40,6 +42,27 @@ fn effects(w: &tauri::WebviewWindow, e: &str) -> String {
         let _ = window_vibrancy::clear_acrylic(w);
         let _ = window_vibrancy::clear_mica(w);
         "plain".into()
+    }
+}
+fn frameless(w: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = w.hwnd() {
+        #[link(name = "dwmapi")]
+        unsafe extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: isize,
+                attribute: u32,
+                value: *const std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
+        let corner = 2u32;
+        let border = 0xfffffffeu32;
+        // Windows 11: preserve rounded corners while suppressing the DWM border.
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd.0 as isize, 33, (&corner as *const u32).cast(), 4);
+            let _ = DwmSetWindowAttribute(hwnd.0 as isize, 34, (&border as *const u32).cast(), 4);
+        }
     }
 }
 #[tauri::command]
@@ -258,6 +281,10 @@ fn open_link(url: String) -> Result<(), String> {
 fn get_diagnostics(state: State<Backend>) -> Vec<spotify_client::Diagnostic> {
     state.client.diagnostics()
 }
+#[tauri::command]
+fn get_media_status(state: State<media_signal::Watcher>) -> String {
+    state.status()
+}
 fn main() {
     tauri::Builder::default()
         .plugin(
@@ -282,6 +309,7 @@ fn main() {
                 settings: std::sync::Mutex::new(s),
                 auth_cancel: std::sync::Mutex::new(None),
             });
+            app.manage(media_signal::start(app.handle().clone()));
             let show = MenuItem::with_id(app, "show", "Показать / скрыть", true, None::<&str>)?;
             let pin = MenuItem::with_id(
                 app,
@@ -358,8 +386,14 @@ fn main() {
             disconnect,
             spotify,
             get_diagnostics,
+            get_media_status,
             open_link
         ])
-        .run(tauri::generate_context!())
-        .expect("Sway runtime");
+        .build(tauri::generate_context!())
+        .expect("Sway runtime")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<media_signal::Watcher>().stop();
+            }
+        });
 }

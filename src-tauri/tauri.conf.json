@@ -18,10 +18,13 @@
         "width": 448,
         "height": 600,
         "minWidth": 420,
-        "minHeight": 188,
+        "minHeight": 220,
         "decorations": false,
         "transparent": true,
-        "resizable": false
+        "resizable": true,
+        "shadow": false,
+        "maxWidth": 1100,
+        "maxHeight": 1000
       }
     ],
     "security": {

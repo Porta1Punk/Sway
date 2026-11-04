@@ -1,11 +1,19 @@
 {
   "identifier": "main",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
     "core:window:allow-set-size",
     "core:window:allow-hide",
-    "core:window:allow-is-visible"
+    "core:window:allow-is-visible",
+    "core:window:allow-start-resize-dragging",
+    "core:window:allow-set-min-size",
+    "core:window:allow-set-max-size",
+    "core:window:allow-inner-size",
+    "core:window:allow-scale-factor",
+    "core:window:allow-is-focused"
   ]
 }
