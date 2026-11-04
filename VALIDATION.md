@@ -7,11 +7,11 @@
 | Команда | Фактический результат |
 | --- | --- |
 | `npm run check` | 0 ошибок, 0 предупреждений |
-| `npm test` | 20 тестов в 5 файлах, успешно |
+| `npm test` | 24 теста в 6 файлах, успешно |
 | `npm run build` | Успешно; также выполняется внутри Tauri build |
 | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` | Успешно |
 | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` | Успешно, включая тестовые targets |
-| `cargo test --manifest-path src-tauri/Cargo.toml --locked` | 23 теста, успешно |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked` | 26 тестов, успешно |
 | `npm run tauri -- build` | Release exe и NSIS installer созданы |
 | `npm audit --omit=dev` | 0 уязвимостей |
 | `npm audit` | Exit 1: три low в dev-цепочке Svelte plugin / inspector / deepmerge; автоматического исправления нет |
@@ -20,11 +20,11 @@
 
 ## Что покрыто
 
-**UI / TS, 20 тестов:** clock interpolation/clamp/pause; пустой playback; команды pause/seek и защита drag от poll; disabled actions; длинные заголовки; пустая очередь; поиск playlists; callback настроек; сетевой alert и вкладки; очередь команд после ошибки; инвалидация request tickets; playback-команда при незавершённом queue read; tray revision и отклонение старого события; подтверждённый pin после ошибки записи; игнорирование contents после навигации; последовательная пагинация с пропущенными unavailable rows; Demo Mode без Spotify IPC и с рабочей паузой; quota countdown и отсутствие новых reads; старый queue response после disconnect; валидная отправка формы Client ID и кнопка cancel.
+**UI / TS, 24 теста:** clock interpolation/clamp/pause; пустой playback; команды pause/seek и защита drag от poll; disabled actions; длинные заголовки; пустая очередь; поиск playlists; callback настроек; сетевой alert и вкладки; очередь команд после ошибки; инвалидация request tickets; playback-команда при незавершённом queue read; tray revision и отклонение старого события; подтверждённый pin после ошибки записи; игнорирование contents после навигации; последовательная пагинация с пропущенными unavailable rows; Demo Mode без Spotify IPC и с рабочей паузой; quota countdown и отсутствие новых reads; старый queue response после disconnect; валидная отправка формы Client ID и кнопка cancel.
 
-**Rust, 23 теста:** PKCE RFC7636; state/denial/duplicate query parameters; timeout и отмена future; TCP callback с неправильным методом/state/duplicate code и фрагментированным корректным запросом; HTTP completion 200/400 по результату persistence; atomic replace настроек и failure path; rollback pin при disk error; запрет записи при window error; patch validation и защита client_id; URI parser; HTTP error mapping; Retry-After (seconds/date/default/bounds).
+**Rust, 26 тестов:** PKCE RFC7636; state/denial/duplicate query parameters; timeout и отмена future; TCP callback с неправильным методом/state/duplicate code и фрагментированным корректным запросом; HTTP completion 200/400 по результату persistence; atomic replace настроек и failure path; rollback pin при disk error; запрет записи при window error; patch validation и защита client_id; URI parser; HTTP error mapping; Retry-After (seconds/date/default/bounds).
 
-Из них **11 асинхронных HTTP-интеграционных тестов Spotify Client** используют реальный reqwest, loopback TCP mock server и in-memory TokenStore: refresh rotation, один refresh после 401, прекращение после второго 401, 403 без повторов, API quota/cooldown, истечение rate cooldown, 429 token endpoint, 204/пустой body/неожиданный JSON/сломанный JSON, connection refused. Это интеграция transport/client, не настоящего Spotify. Один тест объединяет несколько ответов. Заголовки и формы проверяются в mock requests; фиктивные токены не являются credentials.
+Из них **13 асинхронных HTTP-интеграционных тестов Spotify Client** используют реальный reqwest, loopback TCP mock server и in-memory TokenStore: refresh rotation, один refresh после 401, прекращение после второго 401, 403 без повторов, API quota/cooldown, истечение rate cooldown, 429 token endpoint, 204/пустой body/неожиданный JSON/сломанный JSON, connection refused. Это интеграция transport/client, не настоящего Spotify. Один тест объединяет несколько ответов. Заголовки и формы проверяются в mock requests; фиктивные токены не являются credentials.
 
 ## Границы доказательств
 
@@ -32,7 +32,7 @@
 - Credential Manager не заменяет mock store в production, но реальная запись/ротация/удаление credential не проверялись тестами. Rollback между credential и settings реализован для возвращаемых ошибок, не является транзакцией между OS-хранилищами при падении процесса.
 - Unit-тест commit симулирует успешный/неуспешный pin; реальный Win32 always-on-top, tray events и межоконный native E2E вручную не проверены. UI-тесты используют mock Tauri IPC/events, не WebView2.
 - OAuth TCP tests не открывают настоящий системный браузер и не выполняют реальный authorization-code exchange. Completion helper проверен отдельно от OS credential persistence.
-- Новый release exe/installer собран; запуск, установка на чистую Windows, подпись, DPI/несколько мониторов, Acrylic/Mica, start_hidden и visual QA версии 0.1.1 не объявляются пройденными. Smoke test onboarding 0.1.0 был выполнен на предыдущем этапе и не подтверждает новый релиз.
+- Новый release exe запускался для layout и read-only playback диагностики (подробности ниже). Установка на чистую Windows, подпись, DPI/несколько мониторов, start_hidden и полноценная compositor QA не объявляются пройденными. Smoke test onboarding 0.1.0 был выполнен на предыдущем этапе и не подтверждает новый релиз.
 - Не проверялись многосуточная работа, изменения плейлиста во время offset pagination и несколько одновременно запущенных экземпляров.
 
 ## Локальные артефакты
@@ -57,6 +57,20 @@
 
 Выбран минимальный вариант вместо отдельных независимых Client для reads/commands: единое состояние авторизации и cooldown сохраняется. Refresh HTTP, ротация credential и login/disconnect сериализуются session mutex. Версия access token предотвращает повторный refresh для нескольких 401 от одной версии, даже если token endpoint возвращает ту же строку access token. Поколение изменяется при login/disconnect; ответы старого поколения (200/401/429) отклоняются до refresh, изменения cooldown или выдачи данных. Конкурентные 429 сохраняют максимальный deadline и признак quota.
 
-Добавлены три теста с реальным loopback HTTP: (1) queue GET заблокирован, pause достигает endpoint и завершается до освобождения queue; затем имитируется disconnect/reconnect, поздние 200/401/429 отклоняются и не изменяют новую сессию; (2) одновременные 401 выполняют один refresh и одну ротацию; (3) конкурентные 429 не сокращают общий cooldown, следующая команда блокируется локально. Итог: 23 Rust tests и 20 UI tests. Settings/credential переход моделируется через тот же Session::clear_session, реальный Windows Credential Manager и native IPC этим тестом не покрываются.
+Добавлены три теста с реальным loopback HTTP: (1) queue GET заблокирован, pause достигает endpoint и завершается до освобождения queue; затем имитируется disconnect/reconnect, поздние 200/401/429 отклоняются и не изменяют новую сессию; (2) одновременные 401 выполняют один refresh и одну ротацию; (3) конкурентные 429 не сокращают общий cooldown, следующая команда блокируется локально. Итог: 26 Rust tests и 24 UI tests. Settings/credential переход моделируется через тот же Session::clear_session, реальный Windows Credential Manager и native IPC этим тестом не покрываются.
 
 Ограничения: команда может ждать необходимый refresh или незавершённый login, но не обычный GET; уже отправленные запросы не отменяются физически, поэтому remote side effect команды может произойти после disconnect. Запрос, прошедший проверку cooldown до поступления конкурентного 429, может уже находиться в сети; остановить его задним числом нельзя. Native/Premium ручная приёмка и остальные ограничения выше сохраняются. Новых функций и изменений дизайна нет.
+
+## Актуальное дополнение: команды Spotify и Smoked Glass
+
+См. [SPOTIFY_DIAGNOSIS](docs/SPOTIFY_DIAGNOSIS.md) для доказательств и ручных шагов (из docs используйте соседний SPOTIFY_DIAGNOSIS.md). При успешных GET массовые отказы мутаций могли скрывать 411: wire-тест подтвердил отсутствие Content-Length в прежнем reqwest PUT. Теперь пустые PUT/POST явно имеют длину 0, playlist context — JSON. Реальный исходный статус не известен. На этой машине настроенная сессия реально вернула HTTP 204 на playback; активного воспроизведения не было, команды не запускались.
+
+Новый commands.rs выделяет проверяемое построение запросов. ApiError содержит компактную boxed diagnostic запись; кольцо 32 безопасных traces в Rust доступно по get_diagnostics/кнопке ⓘ. Query/device ID/token/header не отражаются, неизвестные произвольные сообщения не логируются. Матрица 9 actions × 7 HTTP outcomes проверяет body/length/query/method/JSON/204 и конкретные ошибки. Сохранены concurrent HTTP, refresh/rotation и generations. Новые UI-тесты проверяют failed volume rollback и native compact size при startup; accent-тесты — CORS fallback и кэширование. Итог: 26 Rust tests, 24 UI/TS tests.
+
+Smoked Glass: compact 420×188, expanded/onboarding 448×600; @lucide/svelte 1.68.0 вместо псевдоиконок, палитра charcoal/lavender, обложка без crop, локальный cover-accent sampler 12×12 с кэшем 24, CSS-переменные, typed color transition, custom seek с увеличенной областью нажатия, hover/pressed/disabled, тонкие внутренние scrollbars, сгруппированные Settings и компактные notices. prefers-reduced-motion отключает анимации; постоянной декоративной нагрузки нет.
+
+Native effects используют Acrylic с меньшим tint alpha, отдельный Mica API и plain fallback при ошибке. Backend get_effect_status позволяет UI использовать подходящую CSS-подложку; preview_effect меняет эффект в Demo без записи пользовательских настроек. Проверены реальные debug/release окна WebView2 через PrintWindow: Compact, Expanded/Demo, Queue с cover, пустая очередь/нет устройства (реальная сессия), пустые Playlists, Settings со scroll, Onboarding, блок diagnostics, выбор Acrylic/Mica/plain. Обнаруженные default scrollbar, hover contrast и oversized startup compact исправлены. Реальный compositor backdrop на светлых/тёмных обоях PrintWindow не доказывает; screen capture не был надёжно привязан к desktop окна, поэтому визуальное качество blur остаётся ручной проверкой. Mica и Acrylic дали разные нативные снимки, не объявляются эквивалентными. Скриншоты и QA-скрипты только в ignored artifacts.
+
+Финальные проверки: check без ошибок/предупреждений, UI/Rust tests, fmt, all-targets Clippy -D warnings, Vite release, Tauri release + NSIS; production npm audit без находок. Установщик не устанавливался. Реальные команды Premium, изменение устройства, воспроизведение playlist и визуальная приёмка compositor остаются непроверенными. Первые прогоны выявили large ApiError (исправлено Box), startup size и volume DOM rollback (исправлено и покрыто тестом); PASS относится к повторным прогонам.
+
+Финальный native release повторно запущен после исправлений: проверены пустая очередь и восстановление Compact после перезапуска без лишней области Expanded. Отдельный HTTP-test классифицирует timeout до headers и во время чтения body. Итоговые Rust tests: 26 (13 асинхронных HTTP-интеграционных тестов плюс unit/TCP callback/settings tests). Визуальные QA-процессы завершены; пользовательские credentials не извлекались и мутации реального Spotify не выполнялись.
