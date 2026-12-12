@@ -3,57 +3,61 @@ export interface Size {
   height: number;
 }
 export const limits = {
+  cover: {
+    min: { width: 128, height: 128 },
+    initial: { width: 180, height: 180 },
+    max: { width: 400, height: 400 },
+  },
   compact: {
     min: { width: 420, height: 220 },
+    initial: { width: 420, height: 220 },
     max: { width: 700, height: 320 },
   },
   expanded: {
     min: { width: 448, height: 510 },
+    initial: { width: 448, height: 600 },
     max: { width: 1100, height: 1000 },
   },
 };
-export function bounded(mode: "compact" | "expanded", size: Size): Size {
-  const l = limits[mode];
-  return {
-    width: Math.max(
-      l.min.width,
+export type WindowMode = keyof typeof limits;
+
+export function bounded(mode: WindowMode, size: Size): Size {
+  const { min, max, initial } = limits[mode];
+  const clamp = (axis: keyof Size) =>
+    Math.max(
+      min[axis],
       Math.min(
-        l.max.width,
-        Number.isFinite(size.width) ? size.width : l.min.width,
+        max[axis],
+        Number.isFinite(size[axis]) ? size[axis] : initial[axis],
       ),
-    ),
-    height: Math.max(
-      l.min.height,
-      Math.min(
-        l.max.height,
-        Number.isFinite(size.height) ? size.height : l.min.height,
-      ),
-    ),
-  };
+    );
+  const width = clamp("width");
+  return { width, height: mode === "cover" ? width : clamp("height") };
 }
-export function loadSize(
-  mode: "compact" | "expanded",
-  storage?: Storage,
-): Size {
+
+// A drag on just one edge should resize both axes of the artwork.
+export function squareSize(size: Size, lastSide: number): Size {
+  const side =
+    Math.abs(size.width - lastSide) >= Math.abs(size.height - lastSide)
+      ? size.width
+      : size.height;
+  return bounded("cover", {
+    width: Math.round(side),
+    height: Math.round(side),
+  });
+}
+export function loadSize(mode: WindowMode, storage?: Storage): Size {
   try {
     const saved = JSON.parse(
       (storage ?? localStorage).getItem(`sway-size-${mode}`) ?? "null",
     );
-    return bounded(
-      mode,
-      saved ??
-        (mode === "compact"
-          ? { width: 420, height: 220 }
-          : { width: 448, height: 600 }),
-    );
+    return bounded(mode, saved ?? limits[mode].initial);
   } catch {
-    return mode === "compact"
-      ? { width: 420, height: 220 }
-      : { width: 448, height: 600 };
+    return { ...limits[mode].initial };
   }
 }
 export function saveSize(
-  mode: "compact" | "expanded",
+  mode: WindowMode,
   size: Size,
   storage: Storage = localStorage,
 ) {

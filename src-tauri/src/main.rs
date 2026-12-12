@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod artwork;
 mod auth;
 mod media_signal;
 mod settings;
@@ -421,6 +422,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            artwork::cover_bytes,
             get_settings,
             get_effect_status,
             preview_effect,

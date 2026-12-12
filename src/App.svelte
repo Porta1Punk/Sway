@@ -2,10 +2,16 @@
   import { advanceQueue, type QueueState } from "./queue-navigation";
   import { themeById } from "./themes";
   import Icon from "./Icon.svelte";
-  import { coverAccent } from "./accent";
+  import { coverPalette } from "./accent";
   import { Notices, type Notice } from "./notifications";
   import { intent, matches, pollInterval } from "./playback-sync";
-  import { loadSize, saveSize, limits } from "./window-layout";
+  import {
+    loadSize,
+    saveSize,
+    limits,
+    squareSize,
+    type WindowMode,
+  } from "./window-layout";
   import { onMount, tick } from "svelte";
   import { invoke, isTauri } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -35,18 +41,20 @@
   let volumeDraft: number | null = null;
   let authExpired = false;
   let actualEffect = "plain";
-  let accent = "190, 176, 236";
-  $: palette = themeById(settings.theme);
-  $: activeAccent = palette.id === "auto" ? accent : palette.accent;
+  let sampled = themeById("auto");
+  $: selectedTheme = themeById(settings.theme);
+  $: palette = selectedTheme.id === "auto" ? sampled : selectedTheme;
   let coverUrl: string | undefined;
   let coverEpoch = 0;
   $: {
-    const url = p?.item ? art(p.item) : undefined;
+    const url =
+      selectedTheme.id === "auto" && p?.item ? art(p.item) : undefined;
     if (url !== coverUrl) {
       coverUrl = url;
       const epoch = ++coverEpoch;
-      void coverAccent(url).then((c) => {
-        if (epoch === coverEpoch) accent = c;
+      void coverPalette(url).then((colors) => {
+        if (epoch === coverEpoch && alive)
+          sampled = { ...themeById("auto"), ...colors };
       });
     }
   }
@@ -73,7 +81,12 @@
       report("Не удалось сохранить выбор на этом устройстве", "storage");
     }
   }
-  let expanded = preference("sway-expanded") !== "false";
+  let previousMode: "expanded" | "compact" =
+    preference("sway-expanded") === "false" ? "compact" : "expanded";
+  let mode: WindowMode =
+    preference("sway-cover") === "true" ? "cover" : previousMode;
+  $: expanded = mode === "expanded";
+  $: coverOnly = mode === "cover" && connected;
   let tab = "queue",
     ready = false,
     authBusy = false,
@@ -99,7 +112,8 @@
   let lastInteraction = 0;
   let focused = true;
   let visible = true;
-  let windowMode: "compact" | "expanded" = "expanded";
+  let windowMode: WindowMode = "expanded";
+  let lastSide = limits.cover.initial.width;
   let applyingSize = false;
   let resizedTimer: ReturnType<typeof setTimeout> | undefined;
   let focusTimer: ReturnType<typeof setTimeout> | undefined;
@@ -269,6 +283,11 @@
   $: if (!expanded || busy || restricted || !p?.device?.supports_volume)
     volumeDraft = null;
   function shortcut(e: KeyboardEvent) {
+    if (e.key === "Escape" && coverOnly) {
+      e.preventDefault();
+      void changeMode(previousMode);
+      return;
+    }
     if (e.key === "Escape" && showDiagnostics) {
       showDiagnostics = false;
       return;
@@ -282,6 +301,7 @@
       busy ||
       showDiagnostics ||
       (e.target instanceof HTMLElement &&
+        !e.target.matches(".cover-handle") &&
         e.target.closest(
           "input,select,textarea,button,dialog,[contenteditable]",
         ))
@@ -402,33 +422,57 @@
       window.open("https://open.spotify.com", "_blank", "noopener");
     else if (url.startsWith("https://")) window.open(url, "_blank", "noopener");
   }
+  async function changeMode(next: WindowMode) {
+    if (applyingSize || next === mode) return;
+    const before = mode;
+    mode = next;
+    showDiagnostics = false;
+    if (!(await resize())) {
+      mode = before;
+      await resize();
+      return;
+    }
+    if (next !== "cover") {
+      previousMode = next;
+      remember("sway-expanded", String(next === "expanded"));
+    }
+    remember("sway-cover", String(next === "cover"));
+    if (next === "expanded") await switchTab(tab);
+  }
   async function resize() {
-    if (!isTauri()) return;
-    const mode =
-      expanded || !(demo || settings.client_id) ? "expanded" : "compact";
-    windowMode = mode;
+    if (!isTauri()) return true;
+    const target = demo || settings.client_id ? mode : "expanded";
+    const previous = windowMode;
+    windowMode = target;
+    clearTimeout(resizedTimer);
     applyingSize = true;
     try {
       const w = getCurrentWindow();
       if (w.isFocused) focused = await w.isFocused();
       visible = await w.isVisible();
-      const { min, max } = limits[mode];
+      const { min, max } = limits[target];
       const minimum = () =>
         w.setMinSize(new LogicalSize(min.width, min.height));
       const maximum = () =>
         w.setMaxSize(new LogicalSize(max.width, max.height));
-      // The compact maximum height is smaller than the expanded minimum.
-      if (mode === "expanded") {
+      // Widen the limits before crossing disjoint size ranges.
+      if (
+        min.width > limits[previous].max.width ||
+        min.height > limits[previous].max.height
+      ) {
         await maximum();
         await minimum();
       } else {
         await minimum();
         await maximum();
       }
-      const size = loadSize(mode);
+      const size = loadSize(target);
+      if (target === "cover") lastSide = size.width;
       await w.setSize(new LogicalSize(size.width, size.height));
+      return true;
     } catch (e) {
       report(e, "window");
+      return false;
     } finally {
       applyingSize = false;
     }
@@ -858,8 +902,16 @@
                 const size = (await w.innerSize()).toLogical(
                   await w.scaleFactor(),
                 );
-                if (alive && !applyingSize && mode === windowMode)
-                  saveSize(mode, size);
+                if (!alive || applyingSize || mode !== windowMode) return;
+                if (mode === "cover") {
+                  const square = squareSize(size, lastSide);
+                  lastSide = square.width;
+                  if (Math.abs(size.width - size.height) > 0.75)
+                    await w.setSize(
+                      new LogicalSize(square.width, square.height),
+                    );
+                  saveSize(mode, square);
+                } else saveSize(mode, size);
               } catch (e) {
                 if (alive) report(e, "window");
               }
@@ -953,53 +1005,60 @@
 
 <svelte:window onkeydown={shortcut} />
 <main
-  style={`--opacity:${settings.opacity};--accent:${activeAccent};--cover-color:rgb(${activeAccent});--surface:${palette.surface};--muted:${palette.muted}`}
+  style={`--opacity:${settings.opacity};--accent:${palette.accent};--cover-color:rgb(${palette.accent});--surface:${palette.surface};--muted:${palette.muted}`}
   class:plain={actualEffect === "plain"}
   class:preview={!isTauri()}
-  class:compact={!expanded && connected}
+  class:compact={mode === "compact" && connected}
+  class:cover-only={coverOnly}
 >
-  <header data-tauri-drag-region>
-    <span class="brand" data-tauri-drag-region
-      ><Icon name="wave" size={18} />SWAY {#if demo}<span
-          class="muted"
-          data-tauri-drag-region>DEMO MODE</span
-        >{/if}</span
-    >
-    <nav>
-      <button
-        aria-expanded={showDiagnostics}
-        class:active={showDiagnostics}
-        title="Диагностика Spotify"
-        onclick={diagnosticDetails}><Icon name="info" size={15} /></button
+  {#if !coverOnly}<header data-tauri-drag-region>
+      <span class="brand" data-tauri-drag-region
+        ><Icon name="wave" size={18} />SWAY {#if demo}<span
+            class="muted"
+            data-tauri-drag-region>DEMO MODE</span
+          >{/if}</span
       >
-      {#if isTauri() && !demo}<button
-          aria-pressed={settings.pinned}
-          class:active={settings.pinned}
-          title="Поверх всех окон"
-          disabled={saving || authBusy}
-          onclick={async () => {
-            await save({ pinned: !settings.pinned });
-          }}
-          ><Icon name={settings.pinned ? "pin" : "pinOff"} size={16} /></button
-        >{/if}{#if connected}<button
-          disabled={applyingSize}
-          title={expanded ? "Свернуть до мини" : "Развернуть"}
-          onclick={async () => {
-            expanded = !expanded;
-            remember("sway-expanded", String(expanded));
-            await resize();
-            if (expanded) await switchTab(tab);
-          }}><Icon name={expanded ? "collapse" : "expand"} size={17} /></button
-        >{/if}{#if isTauri()}<button
-          title="Скрыть в трей"
-          onclick={() => {
-            notices.dismiss();
-            if (isTauri()) void attempt(() => getCurrentWindow().hide());
-          }}><Icon name="close" size={16} /></button
+      <nav>
+        <button
+          aria-expanded={showDiagnostics}
+          class:active={showDiagnostics}
+          title="Диагностика Spotify"
+          onclick={diagnosticDetails}><Icon name="info" size={15} /></button
         >
-      {/if}
-    </nav>
-  </header>
+        {#if isTauri() && !demo}<button
+            aria-pressed={settings.pinned}
+            class:active={settings.pinned}
+            title="Поверх всех окон"
+            disabled={saving || authBusy}
+            onclick={async () => {
+              await save({ pinned: !settings.pinned });
+            }}
+            ><Icon
+              name={settings.pinned ? "pin" : "pinOff"}
+              size={16}
+            /></button
+          >{/if}{#if connected}<button
+            disabled={applyingSize || authBusy || !!navigation}
+            title="Только обложка (двойной щелчок или Esc для возврата)"
+            aria-label="Только обложка"
+            onclick={() => changeMode("cover")}
+            ><Icon name="square" size={16} /></button
+          >
+          <button
+            disabled={applyingSize}
+            title={expanded ? "Свернуть до мини" : "Развернуть"}
+            onclick={() => changeMode(expanded ? "compact" : "expanded")}
+            ><Icon name={expanded ? "collapse" : "expand"} size={17} /></button
+          >{/if}{#if isTauri()}<button
+            title="Скрыть в трей"
+            onclick={() => {
+              notices.dismiss();
+              if (isTauri()) void attempt(() => getCurrentWindow().hide());
+            }}><Icon name="close" size={16} /></button
+          >
+        {/if}
+      </nav>
+    </header>{/if}
   <div class="notice-lane" role="status" aria-live="polite">
     {#if navigation}<span class="reconnect"
         >Переход по очереди · {step} из {steps}</span
@@ -1065,7 +1124,18 @@
       }}
       {open}
     />{:else if connected}
-    <MiniPlayer {p} {position} {busy} {command} {open} />
+    <MiniPlayer
+      {p}
+      {position}
+      {busy}
+      {command}
+      {open}
+      {coverOnly}
+      restore={() => changeMode(previousMode)}
+      drag={() => {
+        if (isTauri()) void attempt(() => getCurrentWindow().startDragging());
+      }}
+    />
     {#if expanded}<div class="extras">
         <button
           title="Перемешать"
@@ -1217,6 +1287,7 @@
               {open}
             />{:else}<SettingsPanel
               value={settings}
+              automatic={sampled}
               {demo}
               {actualEffect}
               {save}

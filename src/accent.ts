@@ -1,43 +1,95 @@
-const fallback = "190, 176, 236";
-const cache = new Map<string, string>();
-/** One small sample per new cover; original rendered Spotify image is never modified. */
-export async function coverAccent(url?: string): Promise<string> {
-  if (!url) return fallback;
-  if (cache.has(url)) return cache.get(url)!;
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { themes } from "./themes";
+
+type Palette = Pick<(typeof themes)[number], "surface" | "accent" | "muted">;
+const fallback: Palette = themes[0];
+const cache = new Map<string, Palette>();
+
+// Group by hue so complementary colors don't average to grey. Weight
+// saturated midtones more than near-black shadows and white lettering.
+export function samplePalette(pixels: Uint8ClampedArray): Palette {
+  const bins = Array.from({ length: 12 }, () => ({
+    weight: 0,
+    r: 0,
+    g: 0,
+    b: 0,
+  }));
+  let opaque = 0;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const [r, g, b, a] = pixels.subarray(i, i + 4);
+    if (a < 128) continue;
+    opaque++;
+    const high = Math.max(r, g, b);
+    const low = Math.min(r, g, b);
+    const chroma = high - low;
+    if (chroma < 18) continue;
+    const hue =
+      high === r
+        ? (g - b) / chroma
+        : high === g
+          ? 2 + (b - r) / chroma
+          : 4 + (r - g) / chroma;
+    const bin = bins[(Math.round(hue * 2) + 12) % 12];
+    const weight = chroma / 255;
+    bin.weight += weight;
+    bin.r += r * weight;
+    bin.g += g * weight;
+    bin.b += b * weight;
+  }
+  if (!opaque) return fallback;
+  const best = bins.reduce((a, b) => (a.weight > b.weight ? a : b));
+  if (best.weight < opaque * 0.012)
+    return { surface: "26, 27, 30", accent: "225, 226, 230", muted: "#bcbec5" };
+  const channels = [best.r, best.g, best.b];
+  const min = Math.min(...channels);
+  const range = Math.max(...channels) - min;
+  const tint = (base: number, spread: number) =>
+    channels
+      .map((v) => Math.round(base + (spread * (v - min)) / range))
+      .join(", ");
+  return {
+    surface: tint(15, 44),
+    accent: tint(152, 101),
+    muted: "rgb(" + tint(179, 31) + ")",
+  };
+}
+
+async function loadCover(url: string) {
   try {
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.src = url;
     await img.decode();
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 12;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return fallback;
-    ctx.drawImage(img, 0, 0, 12, 12);
-    const data = ctx.getImageData(0, 0, 12, 12).data;
-    let r = 0,
-      g = 0,
-      b = 0,
-      n = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      const light = (data[i] + data[i + 1] + data[i + 2]) / 3;
-      if (light < 28 || light > 235) continue;
-      r += data[i];
-      g += data[i + 1];
-      b += data[i + 2];
-      n++;
+    return img;
+  } catch (error) {
+    if (!isTauri() || !url.startsWith("https://")) throw error;
+    const bytes = await invoke<ArrayBuffer>("cover_bytes", { url });
+    return createImageBitmap(new Blob([bytes]), {
+      resizeWidth: 24,
+      resizeHeight: 24,
+    });
+  }
+}
+
+export async function coverPalette(url?: string): Promise<Palette> {
+  if (!url) return fallback;
+  const cached = cache.get(url);
+  if (cached) return cached;
+  try {
+    const source = await loadCover(url);
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 24;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return fallback;
+      ctx.drawImage(source, 0, 0, 24, 24);
+      const result = samplePalette(ctx.getImageData(0, 0, 24, 24).data);
+      if (cache.size >= 24) cache.delete(cache.keys().next().value!);
+      cache.set(url, result);
+      return result;
+    } finally {
+      if ("close" in source) source.close();
     }
-    if (!n) return fallback;
-    const mean = (r + g + b) / (3 * n);
-    // Keep dark artwork from making active controls look disabled.
-    const color = [r / n, g / n, b / n]
-      .map((v) =>
-        Math.round(Math.max(156, Math.min(250, 199 + (v - mean) * 1.1))),
-      )
-      .join(", ");
-    if (cache.size >= 24) cache.delete(cache.keys().next().value!);
-    cache.set(url, color);
-    return color;
   } catch {
     return fallback;
   }

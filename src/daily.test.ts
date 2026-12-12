@@ -1,6 +1,6 @@
 import { it, expect, vi } from "vitest";
 import { Notices } from "./notifications";
-import { loadSize, saveSize, bounded } from "./window-layout";
+import { loadSize, saveSize, bounded, squareSize } from "./window-layout";
 import { intent, matches, pollInterval } from "./playback-sync";
 import { demoPlayback } from "./demo";
 it("coalesces notifications and disposes every dismissal timer", () => {
@@ -24,6 +24,20 @@ it("coalesces notifications and disposes every dismissal timer", () => {
   } finally {
     vi.useRealTimers();
   }
+});
+it("keeps cover mode square when either edge moves", () => {
+  const horizontal = squareSize({ width: 140, height: 180 }, 180);
+  expect(horizontal).toEqual({ width: 140, height: 140 });
+  expect(squareSize({ width: 140, height: 110 }, 140)).toEqual({
+    width: 128,
+    height: 128,
+  });
+  expect(squareSize({ width: 200, height: 450 }, 140)).toEqual({
+    width: 400,
+    height: 400,
+  });
+  saveSize("cover", horizontal);
+  expect(loadSize("cover")).toEqual(horizontal);
 });
 it("persists independent mode sizes and bounds corrupt input", () => {
   localStorage.clear();

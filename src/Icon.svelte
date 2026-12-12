@@ -28,6 +28,7 @@
     VolumeX,
     AudioLines,
     MonitorSpeaker,
+    Square,
   } from "@lucide/svelte";
   export let name = "music";
   export let size = 18;
@@ -60,6 +61,7 @@
     mute: VolumeX,
     wave: AudioLines,
     device: MonitorSpeaker,
+    square: Square,
   };
 </script>
 

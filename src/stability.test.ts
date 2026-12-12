@@ -86,6 +86,31 @@ it("restores compact native size immediately after loading account settings", as
     ),
   );
 });
+it("shows only transport on the cover and restores the previous window with Escape", async () => {
+  localStorage.setItem("sway-expanded", "false");
+  ipc.invoke.mockImplementation(async (c, a) => standard(c, a));
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  await fireEvent.click(screen.getByLabelText("Только обложка"));
+  await waitFor(() =>
+    expect(ipc.resize).toHaveBeenLastCalledWith(
+      expect.objectContaining({ width: 180, height: 180 }),
+    ),
+  );
+  expect(localStorage.getItem("sway-cover")).toBe("true");
+  expect(screen.queryByText(demoPlayback.item!.name)).toBeNull();
+  expect(screen.queryByRole("slider")).toBeNull();
+  for (const name of ["Предыдущий", "Пауза", "Следующий"])
+    expect(screen.getByRole("button", { name })).toBeEnabled();
+  await fireEvent.keyDown(window, { key: "Escape" });
+  await waitFor(() =>
+    expect(ipc.resize).toHaveBeenLastCalledWith(
+      expect.objectContaining({ width: 420, height: 220 }),
+    ),
+  );
+  expect(localStorage.getItem("sway-cover")).toBe("false");
+  expect(screen.getByText(demoPlayback.item!.name)).toBeVisible();
+});
 it("keeps acknowledged pause when the first post-command GET is stale", async () => {
   let reads = 0;
   ipc.invoke.mockImplementation(async (c, a) => {

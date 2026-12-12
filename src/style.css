@@ -957,6 +957,111 @@ input[type="checkbox"]:focus-visible {
 .loading svg {
   animation: spin 850ms linear infinite;
 }
+
+main.preview.cover-only {
+  width: min(180px, 100vw, 100vh);
+  height: min(180px, 100vw, 100vh);
+}
+main.cover-only .mini {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 100%;
+  width: 100%;
+  padding: 0;
+  gap: 0;
+}
+main.cover-only .art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  transition: none;
+  pointer-events: none;
+}
+.cover-only .art img,
+.cover-only .art .placeholder {
+  border-radius: 0;
+}
+.cover-only .art img {
+  animation: cover-in 180ms ease-out;
+}
+@keyframes cover-in {
+  from {
+    opacity: 0;
+  }
+}
+.cover-handle,
+.cover-handle:enabled:hover,
+.cover-handle:enabled:active {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  transform: none;
+  cursor: grab;
+  border-radius: inherit;
+}
+.cover-handle:active {
+  cursor: grabbing;
+}
+.cover-only .track {
+  position: relative;
+  pointer-events: none;
+}
+.cover-only .transport {
+  margin: 0;
+  gap: 2px;
+  padding: 6px;
+  border-radius: 32px;
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity var(--motion),
+    transform var(--motion);
+  background: rgb(8 10 16 / 80%);
+  color: white;
+}
+.cover-only .transport button {
+  width: 30px;
+  color: white;
+}
+.cover-only .transport .play {
+  width: 40px;
+  color: #121627;
+}
+.cover-only:is(:hover, :has(:focus-visible)) .transport {
+  pointer-events: auto;
+  opacity: 1;
+  transform: none;
+}
+.cover-only .resize-grip {
+  opacity: 0;
+  background: transparent;
+}
+.cover-only .notice-lane:not(:empty) {
+  margin: 0 4px;
+  height: 30px;
+  bottom: 4px;
+  font-size: 11px;
+}
+.cover-only .notice-lane .reconnect {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cover-only .notice-lane .link {
+  flex-shrink: 0;
+}
+@media (hover: none) {
+  .cover-only .transport {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+}
 @keyframes spin {
   to {
     transform: rotate(360deg);

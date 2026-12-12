@@ -1,13 +1,15 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
-  import { themes, themeById } from "./themes";
+  import { themes } from "./themes";
+  export let automatic = themes[0];
   export let value: string | undefined;
   export let disabled = false;
   export let choose: (id: string) => void;
   let trigger: HTMLButtonElement;
   let menu: HTMLDialogElement;
   let expanded = false;
-  $: selected = themeById(value);
+  $: options = [automatic, ...themes.slice(1)];
+  $: selected = options.find((option) => option.id === value) ?? automatic;
 
   function align() {
     if (!menu?.open) return;
@@ -27,7 +29,7 @@
     menu.showModal();
     expanded = true;
     align();
-    focusOption(themes.indexOf(selected));
+    focusOption(options.indexOf(selected));
   }
   function navigate(e: KeyboardEvent) {
     const index = Array.from(menu.querySelectorAll("button")).indexOf(
@@ -95,7 +97,7 @@
   onclose={() => (expanded = false)}
 >
   <div class="theme-options">
-    {#each themes as theme}
+    {#each options as theme}
       <button
         aria-pressed={selected.id === theme.id}
         onclick={() => {

@@ -1,5 +1,7 @@
 <script lang="ts">
   import ThemePicker from "./ThemePicker.svelte";
+  import { themes } from "./themes";
+  export let automatic = themes[0];
   import type { Settings } from "./lib";
   export let value: Settings;
   export let save: (patch: Partial<Settings>) => void | Promise<void>;
@@ -33,6 +35,7 @@
     >
   {/if}
   <ThemePicker
+    {automatic}
     value={draft.theme}
     disabled={busy}
     choose={(theme) => persist({ theme })}
