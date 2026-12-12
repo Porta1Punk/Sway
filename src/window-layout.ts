@@ -9,12 +9,12 @@ export const limits = {
     max: { width: 400, height: 400 },
   },
   compact: {
-    min: { width: 420, height: 220 },
+    min: { width: 280, height: 148 },
     initial: { width: 420, height: 220 },
     max: { width: 700, height: 320 },
   },
   expanded: {
-    min: { width: 448, height: 510 },
+    min: { width: 300, height: 340 },
     initial: { width: 448, height: 600 },
     max: { width: 1100, height: 1000 },
   },

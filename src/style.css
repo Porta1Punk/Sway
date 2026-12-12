@@ -669,6 +669,22 @@ footer .link {
   opacity: 0.7;
   z-index: 5;
 }
+.resize-grip:not([data-corner="SouthEast"]) {
+  width: 14px;
+  min-height: 14px;
+  opacity: 0;
+}
+.resize-grip:is([data-corner="NorthEast"], [data-corner="NorthWest"]) {
+  top: 0;
+  bottom: auto;
+}
+.resize-grip:is([data-corner="SouthWest"], [data-corner="NorthWest"]) {
+  right: auto;
+  left: 0;
+}
+.resize-grip:is([data-corner="SouthWest"], [data-corner="NorthEast"]) {
+  cursor: nesw-resize;
+}
 .onboarding,
 .settings,
 .diagnostics {
@@ -952,6 +968,182 @@ input[type="checkbox"]:focus-visible {
   }
   .onboarding {
     padding-top: 8px;
+  }
+}
+/* Keep the transport and seek bar usable even at 280 × 148. */
+@media (max-width: 419px),
+  (max-height: 219px),
+  (min-height: 321px) and (max-height: 459px) {
+  header {
+    height: 34px;
+    padding: 1px 8px 1px 14px;
+  }
+  .brand {
+    gap: 5px;
+    letter-spacing: 1.6px;
+  }
+  nav {
+    gap: 0;
+  }
+  main:not(.cover-only) .mini {
+    padding: 2px 12px 6px;
+    gap: 10px;
+  }
+  main:not(.cover-only) .art {
+    width: min(31vw, 100px);
+  }
+  main:not(.cover-only) .track strong {
+    font-size: 15px;
+    line-height: 20px;
+  }
+  .track small {
+    font-size: 12px;
+    line-height: 16px;
+  }
+  main:not(.cover-only) .transport {
+    margin: 2px 0 0;
+    gap: 4px;
+  }
+  main:not(.cover-only) .play {
+    width: 34px;
+    min-height: 34px;
+  }
+  input.seek {
+    height: 16px;
+  }
+  .times {
+    line-height: 14px;
+  }
+  .notice-lane:not(:empty) {
+    height: 28px;
+    margin: 0 12px;
+    bottom: 2px;
+  }
+  .reconnect {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .notice-lane .link {
+    flex-shrink: 0;
+  }
+  .extras {
+    padding: 0 12px 2px;
+  }
+  .tabs {
+    margin: 0 12px;
+    padding-block: 3px;
+  }
+  .tabs button {
+    min-height: 30px;
+    padding: 4px;
+  }
+  .content {
+    padding: 6px 12px 2px;
+  }
+  .paneltools,
+  .search {
+    margin-bottom: 4px;
+  }
+  .row {
+    gap: 5px;
+    min-height: 46px;
+    padding: 4px 2px;
+  }
+  .row img,
+  .row .placeholder {
+    width: 34px;
+    height: 34px;
+  }
+  footer {
+    min-height: 32px;
+    padding: 0 20px 0 12px;
+  }
+}
+@media (max-height: 219px) {
+  main.compact:has(.notice-lane:not(:empty)) .mini {
+    padding-bottom: 32px;
+  }
+  main.compact:has(.notice-lane:not(:empty)) .art {
+    width: min(31vw, 100px, calc(100vh - 72px));
+  }
+}
+@media (max-height: 175px) {
+  .compact:has(.notice-lane:not(:empty)) :is(.metadata small, .times) {
+    display: none;
+  }
+}
+@media (max-width: 419px) {
+  .extras > button span {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .volume {
+    width: 65%;
+  }
+  .theme-options button {
+    padding: 4px;
+    gap: 5px;
+    font-size: 12px;
+  }
+  .theme-options .swatch {
+    width: 18px;
+    height: 18px;
+  }
+  .theme-row:has(.window-effects) {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .window-effects {
+    width: 100%;
+  }
+  .window-effects button {
+    flex: auto;
+  }
+  .settings label {
+    gap: 6px;
+  }
+  .onboarding {
+    padding-inline: 14px;
+  }
+  .redirect code {
+    overflow-wrap: anywhere;
+  }
+  .redirect {
+    padding-left: 6px;
+    gap: 2px;
+  }
+}
+@media (max-width: 339px) {
+  .brand .muted {
+    font-size: 9px;
+    letter-spacing: 0;
+  }
+  .transport .source {
+    width: 30px;
+  }
+  .source span {
+    display: none;
+  }
+  .transport .source svg {
+    width: 15px;
+    height: 15px;
+  }
+  .tabs button {
+    font-size: 12px;
+    gap: 4px;
+  }
+}
+@media (max-height: 399px) {
+  .settings h2 {
+    display: none;
+  }
+  .settings .hint {
+    margin: 0 0 4px;
   }
 }
 .loading svg {

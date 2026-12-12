@@ -66,7 +66,7 @@
         oninput={() => (added = false)}
         placeholder={added
           ? "Трек добавлен в очередь"
-          : "Ссылка на трек или Spotify URI"}
+          : "Ссылка на трек или URI"}
       />
       <button
         class:success={added}

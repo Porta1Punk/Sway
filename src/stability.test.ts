@@ -1,9 +1,13 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import { demoPlayback } from "./demo";
+import { PhysicalSize } from "@tauri-apps/api/dpi";
 const ipc = vi.hoisted(() => ({
   invoke: vi.fn(),
   resize: vi.fn(),
+  minimum: vi.fn(),
+  drag: vi.fn(),
+  onResized: vi.fn(),
   handlers: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -12,7 +16,9 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
-    setMinSize: vi.fn(),
+    setMinSize: ipc.minimum,
+    startResizeDragging: ipc.drag,
+    onResized: ipc.onResized,
     setMaxSize: vi.fn(),
     setSize: ipc.resize,
     isVisible: async () => true,
@@ -73,6 +79,9 @@ function deferred<T>() {
 beforeEach(() => {
   ipc.invoke.mockReset();
   ipc.resize.mockClear();
+  ipc.minimum.mockClear();
+  ipc.drag.mockClear();
+  ipc.onResized.mockResolvedValue(() => {});
   ipc.handlers.clear();
   localStorage.clear();
 });
@@ -83,6 +92,41 @@ it("restores compact native size immediately after loading account settings", as
   await waitFor(() =>
     expect(ipc.resize).toHaveBeenCalledWith(
       expect.objectContaining({ width: 420, height: 220 }),
+    ),
+  );
+});
+it("resizes from each corner and preserves a quick drag across mode changes", async () => {
+  ipc.invoke.mockImplementation(async (c, a) => standard(c, a));
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  expect(ipc.minimum).toHaveBeenLastCalledWith(
+    expect.objectContaining({ width: 300, height: 340 }),
+  );
+  const [resized] = ipc.onResized.mock.lastCall!;
+  resized({ payload: new PhysicalSize(300, 340) });
+  resized({ payload: new PhysicalSize(0, 0) });
+  await fireEvent.click(screen.getByTitle("Свернуть до мини"));
+  await waitFor(() =>
+    expect(ipc.minimum).toHaveBeenLastCalledWith(
+      expect.objectContaining({ width: 280, height: 148 }),
+    ),
+  );
+  for (const corner of ["NorthWest", "NorthEast", "SouthWest", "SouthEast"]) {
+    const handle = document.querySelector(`[data-corner="${corner}"]`)!;
+    await fireEvent.pointerDown(handle, { button: 0 });
+    expect(ipc.drag).toHaveBeenLastCalledWith(corner);
+  }
+  resized({ payload: new PhysicalSize(280, 148) });
+  await fireEvent.click(screen.getByTitle("Развернуть"));
+  await waitFor(() =>
+    expect(ipc.resize).toHaveBeenLastCalledWith(
+      expect.objectContaining({ width: 300, height: 340 }),
+    ),
+  );
+  await fireEvent.click(screen.getByTitle("Свернуть до мини"));
+  await waitFor(() =>
+    expect(ipc.resize).toHaveBeenLastCalledWith(
+      expect.objectContaining({ width: 280, height: 148 }),
     ),
   );
 });

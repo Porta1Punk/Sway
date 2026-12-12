@@ -93,8 +93,10 @@
       >
       {#if !coverOnly}<button
           class="source"
+          title="Открыть в Spotify"
+          aria-label="Spotify"
           onclick={() => open(p?.item?.external_urls?.spotify ?? "spotify:")}
-          >Spotify <Icon name="external" size={12} /></button
+          ><span>Spotify</span> <Icon name="external" size={12} /></button
         >{/if}
     </div>
     {#if !coverOnly}<input

@@ -46,11 +46,27 @@ it("persists independent mode sizes and bounds corrupt input", () => {
   expect(loadSize("compact")).toEqual({ width: 550, height: 260 });
   expect(loadSize("expanded")).toEqual({ width: 800, height: 900 });
   expect(bounded("compact", { width: 12, height: 99999 })).toEqual({
-    width: 420,
+    width: 280,
     height: 320,
   });
   localStorage.setItem("sway-size-expanded", "not-json");
   expect(loadSize("expanded")).toEqual({ width: 448, height: 600 });
+});
+it("keeps rectangular modes independently resizable down to their new minimums", () => {
+  localStorage.clear();
+  for (const [mode, width, height] of [
+    ["compact", 280, 148],
+    ["expanded", 300, 340],
+  ] as const) {
+    expect(bounded(mode, { width: 0, height: 0 })).toEqual({ width, height });
+    expect(bounded(mode, { width, height: height + 80 })).toEqual({
+      width,
+      height: height + 80,
+    });
+    saveSize(mode, { width: width + 60, height });
+  }
+  expect(loadSize("compact")).toEqual({ width: 340, height: 148 });
+  expect(loadSize("expanded")).toEqual({ width: 360, height: 340 });
 });
 it("keeps deterministic optimistic intents and rejects stale playback", () => {
   const old = structuredClone(demoPlayback);

@@ -33,6 +33,7 @@
   } from "./lib";
   import { demoPlayback, DemoPlayer, demoLists, demoContents } from "./demo";
 
+  const corners = ["SouthEast", "SouthWest", "NorthEast", "NorthWest"] as const;
   let simulation = new DemoPlayer();
   let originalSettings: Settings | undefined;
   let search = "";
@@ -892,10 +893,19 @@
           .catch((e) => report(e, "window"));
       if (w.onResized)
         keep(
-          w.onResized(() => {
+          w.onResized(({ payload }) => {
             clearTimeout(resizedTimer);
-            if (applyingSize) return;
+            if (applyingSize || !payload.width || !payload.height) return;
             const mode = windowMode;
+            // A quick mode change must not discard the last drag.
+            if (mode !== "cover") {
+              try {
+                saveSize(mode, payload.toLogical(window.devicePixelRatio));
+              } catch (e) {
+                report(e, "storage");
+              }
+              return;
+            }
             resizedTimer = setTimeout(async () => {
               if (!alive || applyingSize) return;
               try {
@@ -903,15 +913,11 @@
                   await w.scaleFactor(),
                 );
                 if (!alive || applyingSize || mode !== windowMode) return;
-                if (mode === "cover") {
-                  const square = squareSize(size, lastSide);
-                  lastSide = square.width;
-                  if (Math.abs(size.width - size.height) > 0.75)
-                    await w.setSize(
-                      new LogicalSize(square.width, square.height),
-                    );
-                  saveSize(mode, square);
-                } else saveSize(mode, size);
+                const square = squareSize(size, lastSide);
+                lastSide = square.width;
+                if (Math.abs(size.width - size.height) > 0.75)
+                  await w.setSize(new LogicalSize(square.width, square.height));
+                saveSize(mode, square);
               } catch (e) {
                 if (alive) report(e, "window");
               }
@@ -1147,7 +1153,7 @@
             restricted ||
             p?.actions?.disallows?.toggling_shuffle}
           onclick={() => command("shuffle", { value: !p?.shuffle_state })}
-          ><Icon name="shuffle" size={16} />Вперемешку</button
+          ><Icon name="shuffle" size={16} /><span>Вперемешку</span></button
         >
         <button
           disabled={busy || !p?.device || restricted || repeatModes.length < 2}
@@ -1163,11 +1169,13 @@
               name={p?.repeat_state === "track" ? "repeat1" : "repeat"}
               size={16}
             />{/key}
-          {p?.repeat_state === "track"
-            ? "Трек"
-            : p?.repeat_state === "context"
-              ? "Список"
-              : "Повтор"}</button
+          <span
+            >{p?.repeat_state === "track"
+              ? "Трек"
+              : p?.repeat_state === "context"
+                ? "Список"
+                : "Повтор"}</span
+          ></button
         >
         <div class="volume">
           <button
@@ -1324,25 +1332,32 @@
       </footer>{/if}
   {/if}
 
-  {#if isTauri()}<button
-      class="resize-grip"
-      title="Изменить размер"
-      aria-label="Изменить размер"
-      onpointerdown={(e) => {
-        if (e.button === 0 && isTauri()) {
-          e.preventDefault();
-          void attempt(() =>
-            getCurrentWindow().startResizeDragging("SouthEast"),
-          );
-        }
-      }}
-      ><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"
-        ><path
-          d="M3 10L10 3M7 10L10 7"
-          fill="none"
-          stroke="currentColor"
-        /></svg
-      ></button
-    >
+  {#if isTauri()}
+    {#each coverOnly ? corners.slice(0, 1) : corners as corner}
+      <button
+        class="resize-grip"
+        data-corner={corner}
+        tabindex="-1"
+        title="Изменить размер"
+        aria-label="Изменить размер"
+        onpointerdown={(e) => {
+          if (e.button === 0 && isTauri()) {
+            e.preventDefault();
+            void attempt(() => getCurrentWindow().startResizeDragging(corner));
+          }
+        }}
+        >{#if corner === "SouthEast"}<svg
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            aria-hidden="true"
+            ><path
+              d="M3 10L10 3M7 10L10 7"
+              fill="none"
+              stroke="currentColor"
+            /></svg
+          >{/if}</button
+      >
+    {/each}
   {/if}
 </main>
