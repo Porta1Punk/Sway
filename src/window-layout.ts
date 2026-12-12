@@ -33,10 +33,12 @@ export function bounded(mode: "compact" | "expanded", size: Size): Size {
 }
 export function loadSize(
   mode: "compact" | "expanded",
-  storage: Storage = localStorage,
+  storage?: Storage,
 ): Size {
   try {
-    const saved = JSON.parse(storage.getItem(`sway-size-${mode}`) ?? "null");
+    const saved = JSON.parse(
+      (storage ?? localStorage).getItem(`sway-size-${mode}`) ?? "null",
+    );
     return bounded(
       mode,
       saved ??

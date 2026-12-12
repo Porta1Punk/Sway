@@ -21,6 +21,13 @@
     Plus,
     Music2,
     Info,
+    Copy,
+    Check,
+    ArrowLeft,
+    Search,
+    VolumeX,
+    AudioLines,
+    MonitorSpeaker,
   } from "@lucide/svelte";
   export let name = "music";
   export let size = 18;
@@ -46,6 +53,13 @@
     plus: Plus,
     music: Music2,
     info: Info,
+    copy: Copy,
+    check: Check,
+    back: ArrowLeft,
+    search: Search,
+    mute: VolumeX,
+    wave: AudioLines,
+    device: MonitorSpeaker,
   };
 </script>
 

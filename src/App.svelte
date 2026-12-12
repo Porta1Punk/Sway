@@ -23,8 +23,15 @@
     type Item,
     type Playlist,
   } from "./lib";
-  import { demoPlayback } from "./demo";
+  import { demoPlayback, DemoPlayer, demoLists, demoContents } from "./demo";
 
+  let simulation = new DemoPlayer();
+  let originalSettings: Settings | undefined;
+  let search = "";
+  let queueDraft = "";
+  let lastAudible = 45;
+  let volumeDraft: number | null = null;
+  let authExpired = false;
   let actualEffect = "plain";
   let accent = "190, 176, 236";
   let coverUrl: string | undefined;
@@ -48,9 +55,22 @@
     start_hidden: false,
   };
   let p: Playback | null = demo ? structuredClone(demoPlayback) : null;
-  let expanded = localStorage.getItem("sway-expanded") !== "false";
+  function preference(key: string) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+  function remember(key: string, value: string) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      report("Не удалось сохранить выбор на этом устройстве", "storage");
+    }
+  }
+  let expanded = preference("sway-expanded") !== "false";
   let tab = "queue",
-    error = "",
     ready = false,
     authBusy = false,
     commandCount = 0,
@@ -59,7 +79,8 @@
   let diagnostics: unknown[] = [];
   let showDiagnostics = false;
   let notice: Notice | null = null;
-  let persistent = "";
+  let persistent: Record<string, string> = {};
+  $: warning = Object.values(persistent).filter(Boolean).at(-1) ?? "";
   let localHistory: unknown[] = [];
   const notices = new Notices((v) => (notice = v));
   let confirmed: Playback | null = p;
@@ -86,20 +107,33 @@
   }[] = [];
   async function diagnosticDetails() {
     showDiagnostics = !showDiagnostics;
-    if (showDiagnostics && isTauri())
-      diagnostics = [
-        ...(await invoke<unknown[]>("get_diagnostics")),
-        ...localHistory,
-        ...metrics,
-        { local_signal: await invoke("get_media_status") },
-      ];
+    if (demo || !isTauri()) diagnostics = [...localHistory, ...metrics];
+    if (showDiagnostics && isTauri() && !demo)
+      try {
+        diagnostics = [
+          ...(await invoke<unknown[]>("get_diagnostics")),
+          ...localHistory,
+          ...metrics,
+          { local_signal: await invoke("get_media_status") },
+        ];
+      } catch (e) {
+        diagnostics = localHistory;
+        report(e, "diagnostics");
+      }
   }
-  $: error = Object.values(errors).filter(Boolean).join(" · ");
+  let sessionEpoch = 0;
+  let clientDraft = "";
+  function resetErrors() {
+    errors = {};
+    notices.dispose();
+    persistent = {};
+    retryAt = 0;
+  }
   $: saving = saveCount > 0;
   function clearError(key: string) {
     errors = { ...errors, [key]: "" };
     notices.clear(key);
-    if (!Object.values(errors).some(Boolean)) persistent = "";
+    persistent = { ...persistent, [key]: "" };
   }
   let loading: Record<string, boolean> = {};
   let received = performance.now(),
@@ -125,22 +159,14 @@
       report(new Error("Неподдерживаемый трек"), "play_now");
       return;
     }
-    if (localStorage.getItem("sway-play-now-explained") !== "true") {
+    if (!demo && preference("sway-play-now-explained") !== "true") {
       pendingNow = item;
       return;
     }
     await startNow(item);
   }
   async function startNow(item: Item) {
-    if (demo) {
-      p = { ...demoPlayback, item, is_playing: true };
-      confirmed = structuredClone(p);
-      received = performance.now();
-      return;
-    }
-    if (await command("play_now", { uri: item.uri }, item)) {
-      await loadQueue();
-    }
+    await command("play_now", { uri: item.uri }, item);
   }
   let items: Item[] = [],
     contentItems: Item[] = [],
@@ -148,8 +174,7 @@
   let more = false,
     contentMore = false,
     contentOffset = 0,
-    selectedPlaylist = "",
-    volume = 45;
+    selectedPlaylist = "";
   let alive = true;
   let stale = false;
   const tickets = new Tickets(),
@@ -162,25 +187,92 @@
     now,
   );
   $: cooldown = Math.max(0, Math.ceil((retryAt - now) / 1000));
-  $: busy = authBusy || cooldown > 0;
+  $: busy = authBusy || cooldown > 0 || authExpired;
+  $: restricted = !!p?.device?.is_restricted;
+  $: repeatModes = [
+    "off",
+    ...(!p?.actions?.disallows?.toggling_repeat_context ? ["context"] : []),
+    ...(!p?.actions?.disallows?.toggling_repeat_track ? ["track"] : []),
+  ];
+  $: repeatNext =
+    repeatModes[
+      (repeatModes.indexOf(p?.repeat_state ?? "off") + 1) % repeatModes.length
+    ];
+  $: volume = p?.device?.volume_percent ?? 0;
+  $: if (volume > 0) lastAudible = volume;
+  $: shownVolume = volumeDraft ?? volume;
+  $: if (!expanded || busy || restricted || !p?.device?.supports_volume)
+    volumeDraft = null;
+  function shortcut(e: KeyboardEvent) {
+    if (e.key === "Escape" && showDiagnostics) {
+      showDiagnostics = false;
+      return;
+    }
+    if (
+      e.defaultPrevented ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.altKey ||
+      !connected ||
+      busy ||
+      pendingNow ||
+      showDiagnostics ||
+      (e.target instanceof HTMLElement &&
+        e.target.closest(
+          "input,select,textarea,button,dialog,[contenteditable]",
+        ))
+    )
+      return;
+    if (!p?.device || restricted) return;
+    const denies = p.actions?.disallows ?? {};
+    if (
+      e.code === "Space" &&
+      !(p.is_playing ? denies.pausing : denies.resuming)
+    ) {
+      e.preventDefault();
+      if (!e.repeat) void command(p.is_playing ? "pause" : "play");
+    } else if (
+      e.shiftKey &&
+      !e.repeat &&
+      (e.key === "ArrowLeft" || e.key === "ArrowRight")
+    ) {
+      const next = e.key === "ArrowRight";
+      if (!(next ? denies.skipping_next : denies.skipping_prev)) {
+        e.preventDefault();
+        void command(next ? "next" : "previous");
+      }
+    }
+  }
   function report(e: unknown, key = "local") {
-    const err = e as { message?: string; retry_after?: number };
-    const message = `${key}: ${err.message ?? String(e)}`;
+    const err = (e ?? {}) as {
+      message?: string;
+      retry_after?: number;
+      kind?: string;
+    };
+    const message = err.message ?? String(e);
     errors = { ...errors, [key]: message };
     localHistory = [
       ...localHistory.slice(-31),
       { operation: key, message, at: new Date().toISOString() },
     ];
-    if (
-      ["network", "timeout", "rate", "quota"].includes(
-        (e as { kind?: string }).kind ?? "",
-      )
-    )
-      persistent = message;
-    else notices.push(key, message);
     if (err.retry_after) {
-      retryAt = performance.now() + err.retry_after * 1000;
+      notices.dismiss();
+      retryAt = Math.max(retryAt, performance.now() + err.retry_after * 1000);
       now = performance.now();
+      return;
+    }
+    if (err.kind === "auth") {
+      notices.dismiss();
+      authExpired = true;
+      return;
+    }
+    if (key === "playback" && ["network", "timeout"].includes(err.kind ?? ""))
+      persistent = { ...persistent, [key]: message };
+    else {
+      persistent = { ...persistent, [key]: "" };
+      if (key !== "playback" && notices.current?.key !== key)
+        notices.clear(key);
+      notices.push(key, message);
     }
   }
   async function attempt<T>(work: () => Promise<T>): Promise<T | undefined> {
@@ -196,7 +288,9 @@
     work: () => Promise<T>,
     commit: (v: T) => void,
   ) {
-    if (performance.now() < retryAt) return;
+    if (performance.now() < retryAt || authExpired || !alive || !connected)
+      return;
+    const epoch = sessionEpoch;
     const current = tickets.begin(key);
     loading = { ...loading, [key]: true };
     try {
@@ -204,7 +298,7 @@
       if (alive && current()) {
         commit(value);
         clearError(key);
-        persistent = "";
+
         if (performance.now() >= retryAt) clearError("rate");
       }
     } catch (e) {
@@ -213,11 +307,17 @@
           stale = true;
           if (p) {
             p = { ...p, progress_ms: position };
-            received = performance.now();
+            received = now = performance.now();
           }
         }
         report(e, key);
-      } else if (alive && (e as { retry_after?: number }).retry_after) {
+      } else if (
+        alive &&
+        epoch === sessionEpoch &&
+        connected &&
+        !demo &&
+        (e as { retry_after?: number })?.retry_after
+      ) {
         report(e, "rate");
       }
     } finally {
@@ -226,6 +326,8 @@
   }
   async function open(url: string) {
     if (isTauri()) await attempt(() => invoke("open_link", { url }));
+    else if (url === "spotify:")
+      window.open("https://open.spotify.com", "_blank", "noopener");
     else if (url.startsWith("https://")) window.open(url, "_blank", "noopener");
   }
   async function resize() {
@@ -237,12 +339,20 @@
     try {
       const w = getCurrentWindow();
       if (w.isFocused) focused = await w.isFocused();
-      await w.setMinSize(
-        new LogicalSize(limits[mode].min.width, limits[mode].min.height),
-      );
-      await w.setMaxSize(
-        new LogicalSize(limits[mode].max.width, limits[mode].max.height),
-      );
+      visible = await w.isVisible();
+      const { min, max } = limits[mode];
+      const minimum = () =>
+        w.setMinSize(new LogicalSize(min.width, min.height));
+      const maximum = () =>
+        w.setMaxSize(new LogicalSize(max.width, max.height));
+      // The compact maximum height is smaller than the expanded minimum.
+      if (mode === "expanded") {
+        await maximum();
+        await minimum();
+      } else {
+        await minimum();
+        await maximum();
+      }
       const size = loadSize(mode);
       await w.setSize(new LogicalSize(size.width, size.height));
     } catch (e) {
@@ -252,7 +362,15 @@
     }
   }
   async function poll() {
-    if (demo || !connected || loading.playback || commandCount) return;
+    if (
+      demo ||
+      !connected ||
+      authExpired ||
+      loading.playback ||
+      commandCount ||
+      !visible
+    )
+      return;
     lastPoll = performance.now();
     await read(
       "playback",
@@ -273,19 +391,30 @@
             metric.confirm_ms = performance.now() - expected.issued;
           expected = null;
         }
+        const changed = p?.item?.uri !== value?.item?.uri;
+        if (p?.device?.id !== value?.device?.id) volumeDraft = null;
         confirmed = value;
         p = value;
-        received = performance.now();
+        received = now = performance.now();
         stale = false;
-        if (p?.device) volume = p.device.volume_percent;
+        if (
+          changed &&
+          expanded &&
+          tab === "queue" &&
+          lastQueue &&
+          !loading.queue &&
+          performance.now() - lastQueue > 1500
+        )
+          void loadQueue();
       },
     );
   }
   async function loadQueue() {
     if (demo) {
-      items = p?.item ? [p.item] : [];
+      items = simulation.queue;
       return;
     }
+    if (!visible || performance.now() < retryAt || !connected) return;
     lastQueue = performance.now();
     await read(
       "queue",
@@ -296,7 +425,12 @@
     );
   }
   async function loadPlaylists() {
-    if (demo || loading.playlists) return;
+    if (demo) {
+      playlists = demoLists;
+      more = false;
+      return;
+    }
+    if (loading.playlists) return;
     await read(
       "playlists",
       () =>
@@ -307,19 +441,23 @@
       (page) => {
         if (page) {
           playlists = [...playlists, ...page.items];
-          more = !!page.next;
+          more = !!page.next && page.items.length > 0;
         } else more = false;
       },
     );
   }
   async function loadContents(id = selectedPlaylist, append = true) {
-    if (demo || loading.contents) return;
+    if (loading.contents) return;
     if (!append) {
       selectedPlaylist = id;
       contentItems = [];
       contentOffset = 0;
       contentMore = false;
       tab = "contents";
+    }
+    if (demo) {
+      contentItems = demoContents(id);
+      return;
     }
     const offset = contentOffset;
     await read(
@@ -353,22 +491,29 @@
     const serial = ++actionSerial;
     const metric: (typeof metrics)[number] = { action };
     metrics = [...metrics.slice(-15), metric];
-    if (demo) {
-      if (p) {
-        p.progress_ms = position;
-        received = performance.now();
-        if (action === "play" || action === "pause")
-          p.is_playing = action === "play";
-        if (action === "seek") p.progress_ms = (arg as { value: number }).value;
-        if (action === "shuffle") p.shuffle_state = !p.shuffle_state;
-        if (action === "repeat")
-          p.repeat_state = (arg as { value: string }).value;
-        p = { ...p };
+    if (demo && p) {
+      try {
+        p = simulation.update(
+          p,
+          progress(p, received, performance.now()),
+          action,
+          arg,
+          desiredItem,
+        );
+        items = simulation.queue;
+        received = now = performance.now();
+        confirmed = structuredClone(p);
+        clearError("command:" + action);
+        return true;
+      } catch (e) {
+        report(e, "command:" + action);
+        return false;
       }
-      void tick().then(() => (metric.ui_ms = performance.now() - issued));
-      return true;
     }
-    const clickPosition = position;
+    const clickPosition = stale
+      ? position
+      : progress(p, received, performance.now());
+    const deviceId = p?.device?.id;
     p = intent(p, action, arg, clickPosition);
     if (p && desiredItem)
       p = {
@@ -377,8 +522,8 @@
         progress_ms: 0,
         is_playing: true,
       };
-    received = performance.now();
-    if (p?.device) volume = p.device.volume_percent;
+    received = now = performance.now();
+
     void tick().then(() => (metric.ui_ms = performance.now() - issued));
     commandCount++;
     tickets.invalidate("playback");
@@ -388,8 +533,8 @@
         if (!alive || !connected) throw new Error("Аккаунт отключён");
         await invoke("spotify", {
           action,
-          arg: p?.device?.id
-            ? { ...((arg as object) ?? {}), device_id: p.device.id }
+          arg: deviceId
+            ? { ...((arg as object) ?? {}), device_id: deviceId }
             : arg,
         });
         confirmed = intent(confirmed, action, arg, clickPosition);
@@ -403,7 +548,7 @@
         metric.ack_ms = performance.now() - issued;
         if (serial === actionSerial) {
           p = structuredClone(confirmed);
-          received = performance.now();
+          received = now = performance.now();
           expected = {
             action,
             arg,
@@ -414,14 +559,22 @@
         }
       });
       clearError(`command:${action}`);
+      if (
+        ["play_now", "enqueue", "next", "previous", "playlist_play"].includes(
+          action,
+        ) &&
+        expanded &&
+        tab === "queue"
+      )
+        void loadQueue();
       return true;
     } catch (e) {
       if (serial === actionSerial) {
         p = structuredClone(confirmed);
-        received = performance.now();
+        received = now = performance.now();
         expected = null;
       }
-      if (p?.device) volume = p.device.volume_percent;
+
       report(e, `command:${action}`);
       return false;
     } finally {
@@ -438,9 +591,10 @@
     if (demo) {
       settings = { ...settings, ...patch };
       if (patch.effect && isTauri())
-        actualEffect = await invoke<string>("preview_effect", {
-          effect: patch.effect,
-        });
+        actualEffect =
+          (await attempt(() =>
+            invoke<string>("preview_effect", { effect: patch.effect }),
+          )) ?? "plain";
       return;
     }
     saveCount++;
@@ -460,17 +614,52 @@
   }
   async function connect(id: string) {
     if (authBusy) return;
+    if (!isTauri()) {
+      report("Для входа откройте приложение Sway для Windows");
+      return;
+    }
     authBusy = true;
-    errors = {};
+    resetErrors();
     try {
       await invoke("login", { clientId: id });
       acceptSettings(await invoke("get_settings"));
-      await poll();
+      authExpired = false;
+      clientDraft = "";
+      resetPlayback();
+      await tick();
+      if (connected) {
+        await resize();
+        await poll();
+        if (expanded && tab === "queue" && !stale && !loading.queue)
+          await loadQueue();
+      }
     } catch (e) {
       report(e);
     } finally {
       authBusy = false;
     }
+  }
+  function resetPlayback() {
+    sessionEpoch++;
+    tickets.reset();
+    loading = {};
+    stale = false;
+    pendingNow = null;
+    expected = null;
+    confirmed = p = null;
+    lastAudible = 45;
+    volumeDraft = null;
+    tab = "queue";
+    more = contentMore = false;
+    contentOffset = lastQueue = 0;
+    search = queueDraft = selectedPlaylist = "";
+    items = [];
+    contentItems = [];
+    playlists = [];
+    diagnostics = [];
+    localHistory = [];
+    metrics = [];
+    showDiagnostics = false;
   }
   async function disconnect() {
     if (authBusy) return;
@@ -479,20 +668,25 @@
       await commands.enqueue(async () => {
         if (!demo) await invoke("disconnect");
       });
-      tickets.reset();
-      loading = {};
+      resetPlayback();
+      if (demo && originalSettings) {
+        settings = originalSettings;
+        if (isTauri())
+          actualEffect =
+            (await attempt(() =>
+              invoke<string>("preview_effect", { effect: settings.effect }),
+            )) ?? "plain";
+      } else settings = { ...settings, client_id: "" };
       demo = false;
-      settings = { ...settings, client_id: "" };
-      p = null;
-      confirmed = null;
-      expected = null;
-      items = [];
-      contentItems = [];
-      playlists = [];
-      selectedPlaylist = "";
-      retryAt = 0;
-      errors = {};
+      authExpired = false;
+      resetErrors();
+      clientDraft = "";
       await resize();
+      if (settings.client_id) {
+        await tick();
+        await poll();
+        if (expanded && !stale) await loadQueue();
+      }
     } catch (e) {
       report(e);
     } finally {
@@ -500,6 +694,7 @@
     }
   }
   async function switchTab(t: string) {
+    if (t === "contents" && tab === "contents") return;
     tickets.invalidate("contents");
     loading = { ...loading, contents: false };
     tab = t;
@@ -535,21 +730,36 @@
             },
           ],
         ] as const) {
-          const off = await listen(event, (e) => {
-            if (alive) (handler as (v: unknown) => void)(e.payload);
-          });
+          const off = await attempt(() =>
+            listen(event, (e) => {
+              if (alive) (handler as (v: unknown) => void)(e.payload);
+            }),
+          );
+          if (!off) continue;
           if (alive) unlisten.push(off);
           else off();
         }
-        actualEffect = await invoke<string>("get_effect_status");
+        actualEffect =
+          (await attempt(() => invoke<string>("get_effect_status"))) ?? "plain";
         const value = await attempt(() => invoke<Settings>("get_settings"));
-        if (value && alive) acceptSettings(value);
+        if (value && alive) {
+          if (demo) originalSettings = value;
+          acceptSettings(value);
+        }
       }
       if (!alive) return;
       ready = true;
+      await tick();
       await resize();
       await poll();
-      if (alive && connected && expanded && tab === "queue" && !error)
+      if (
+        alive &&
+        visible &&
+        connected &&
+        expanded &&
+        tab === "queue" &&
+        !stale
+      )
         await loadQueue();
     })().catch((e) => report(e));
     if (isTauri()) {
@@ -586,6 +796,7 @@
           w.onFocusChanged(({ payload }) => {
             focused = payload;
             if (payload) {
+              visible = true;
               clearTimeout(focusTimer);
               focusTimer = setTimeout(
                 () => {
@@ -597,32 +808,58 @@
           }),
         );
     }
+    let checking = false;
     const timer = setInterval(async () => {
       now = performance.now();
-      if (!connected || demo || authBusy || commandCount || cooldown) return;
+      if (
+        demo &&
+        p?.is_playing &&
+        p.item &&
+        progress(p, received, now) >= p.item.duration_ms
+      )
+        void command("end");
+      if (
+        !connected ||
+        demo ||
+        authBusy ||
+        commandCount ||
+        authExpired ||
+        cooldown ||
+        checking
+      )
+        return;
+      checking = true;
+      const previousVisibility = visible;
       visible = isTauri()
-        ? await getCurrentWindow().isVisible()
+        ? ((await attempt(() => getCurrentWindow().isVisible())) ?? visible)
         : !document.hidden;
-      if (!alive || !visible) {
+      checking = false;
+      if (!alive || !visible || !connected || demo || authBusy) {
         notices.dismiss();
         return;
       }
       if (
+        !previousVisibility ||
         now - lastPoll >=
-        pollInterval(
-          visible,
-          focused,
-          !!p?.is_playing,
-          now - lastInteraction < 10000,
-          !!expected,
-        )
+          pollInterval(
+            visible,
+            focused,
+            !!p?.is_playing,
+            now - lastInteraction < 10000,
+            !!expected,
+          )
       )
         await poll();
       if (
+        alive &&
+        connected &&
+        !demo &&
+        visible &&
         expanded &&
         tab === "queue" &&
         !loading.queue &&
-        now - lastQueue >= 30000
+        (!lastQueue || now - lastQueue >= 30000) &&
+        !stale
       )
         await loadQueue();
     }, 500);
@@ -638,43 +875,53 @@
   });
 </script>
 
+<svelte:window onkeydown={shortcut} />
 <main
   style={`--opacity:${settings.opacity};--accent:${accent};--cover-color:rgb(${accent})`}
   class:plain={actualEffect === "plain"}
+  class:preview={!isTauri()}
   class:compact={!expanded && connected}
 >
   <header data-tauri-drag-region>
     <span class="brand" data-tauri-drag-region
-      >SWAY <span class="muted" data-tauri-drag-region
-        >{demo ? "DEMO MODE" : "·"}</span
-      ></span
+      ><Icon name="wave" size={18} />SWAY {#if demo}<span
+          class="muted"
+          data-tauri-drag-region>DEMO MODE</span
+        >{/if}</span
     >
     <nav>
-      <button title="Диагностика Spotify" onclick={diagnosticDetails}
-        ><Icon name="info" size={15} /></button
-      >
       <button
-        class:active={settings.pinned}
-        title="Поверх всех окон"
-        disabled={saving || authBusy}
-        onclick={async () => {
-          await save({ pinned: !settings.pinned });
-        }}><Icon name={settings.pinned ? "pin" : "pinOff"} size={16} /></button
-      ><button
-        title={expanded ? "Свернуть до мини" : "Развернуть"}
-        onclick={async () => {
-          expanded = !expanded;
-          localStorage.setItem("sway-expanded", String(expanded));
-          await resize();
-          if (expanded) await switchTab(tab);
-        }}><Icon name={expanded ? "collapse" : "expand"} size={17} /></button
-      ><button
-        title="Скрыть в tray"
-        onclick={() => {
-          notices.dismiss();
-          if (isTauri()) void getCurrentWindow().hide();
-        }}><Icon name="close" size={16} /></button
+        aria-expanded={showDiagnostics}
+        class:active={showDiagnostics}
+        title="Диагностика Spotify"
+        onclick={diagnosticDetails}><Icon name="info" size={15} /></button
       >
+      {#if isTauri() && !demo}<button
+          aria-pressed={settings.pinned}
+          class:active={settings.pinned}
+          title="Поверх всех окон"
+          disabled={saving || authBusy}
+          onclick={async () => {
+            await save({ pinned: !settings.pinned });
+          }}
+          ><Icon name={settings.pinned ? "pin" : "pinOff"} size={16} /></button
+        >{/if}{#if connected}<button
+          disabled={applyingSize}
+          title={expanded ? "Свернуть до мини" : "Развернуть"}
+          onclick={async () => {
+            expanded = !expanded;
+            remember("sway-expanded", String(expanded));
+            await resize();
+            if (expanded) await switchTab(tab);
+          }}><Icon name={expanded ? "collapse" : "expand"} size={17} /></button
+        >{/if}{#if isTauri()}<button
+          title="Скрыть в трей"
+          onclick={() => {
+            notices.dismiss();
+            if (isTauri()) void attempt(() => getCurrentWindow().hide());
+          }}><Icon name="close" size={16} /></button
+        >
+      {/if}
     </nav>
   </header>
   <div class="notice-lane" role="status" aria-live="polite">
@@ -686,23 +933,46 @@
           onclick={() => notices.dismiss()}
           ><Icon name="close" size={13} /></button
         >
-      </div>{:else if cooldown || persistent}<small title={persistent}
-        >{cooldown ? `Spotify · повтор через ${cooldown} с` : persistent}</small
+      </div>{:else if authExpired && authBusy}
+      <span class="reconnect">Ожидание входа в браузере…</span>
+      <button class="link" onclick={() => attempt(() => invoke("cancel_login"))}
+        >Отменить вход</button
+      >
+    {:else if authExpired}<span class="reconnect">Нужен повторный вход</span
+      ><button
+        class="link"
+        disabled={authBusy}
+        onclick={() => connect(settings.client_id)}>Войти снова</button
+      >{:else if cooldown || warning}<small title={warning}
+        >{cooldown ? `Spotify · повтор через ${cooldown} с` : warning}</small
       >{/if}
   </div>
   {#if showDiagnostics}<section class="diagnostics">
-      <strong>Безопасная диагностика</strong>
-      <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
+      <div class="paneltools">
+        <strong>Диагностика Spotify</strong><button
+          aria-label="Закрыть диагностику"
+          onclick={() => (showDiagnostics = false)}
+          ><Icon name="close" /></button
+        >
+      </div>
+      <pre>{diagnostics.length
+          ? JSON.stringify(diagnostics, null, 2)
+          : "Пока нет событий"}</pre>
     </section>{/if}
-  {#if ready && !connected}<Onboarding
+  {#if showDiagnostics}{:else if ready && !connected}<Onboarding
       busy={authBusy}
+      bind:id={clientDraft}
       {connect}
       cancel={() => attempt(() => invoke("cancel_login"))}
       demo={async () => {
+        originalSettings = settings;
+        simulation = new DemoPlayer();
+        items = simulation.queue;
+        resetErrors();
         demo = true;
         p = structuredClone(demoPlayback);
         confirmed = structuredClone(p);
-        received = performance.now();
+        received = now = performance.now();
         await resize();
       }}
       {open}
@@ -710,119 +980,172 @@
     <MiniPlayer {p} {position} {busy} {command} {open} />
     {#if expanded}<div class="extras">
         <button
+          title="Перемешать"
+          aria-label="Перемешать"
+          aria-pressed={!!p?.shuffle_state}
           class:active={p?.shuffle_state}
           disabled={busy ||
             !p?.device ||
-            p.device.is_restricted ||
+            restricted ||
             p?.actions?.disallows?.toggling_shuffle}
           onclick={() => command("shuffle", { value: !p?.shuffle_state })}
-          ><Icon name="shuffle" size={16} /> Shuffle</button
-        ><button
-          disabled={busy ||
-            !p?.device ||
-            p.device.is_restricted ||
-            p?.actions?.disallows?.toggling_repeat_context ||
-            p?.actions?.disallows?.toggling_repeat_track}
-          onclick={() =>
-            command("repeat", {
-              value:
-                p?.repeat_state === "off"
-                  ? "context"
-                  : p?.repeat_state === "context"
-                    ? "track"
-                    : "off",
-            })}
-          ><Icon
-            name={p?.repeat_state === "track" ? "repeat1" : "repeat"}
-            size={16}
-          />
-          {p?.repeat_state ?? "off"}</button
-        ><input
-          aria-label="Громкость"
-          title="Громкость устройства"
-          type="range"
-          min="0"
-          max="100"
-          bind:value={volume}
-          disabled={busy ||
-            !p?.device?.supports_volume ||
-            p.device.is_restricted}
-          onchange={async (e) => {
-            const slider = e.currentTarget;
-            const ok = await command("volume", { value: +slider.value });
-            if (!ok) slider.value = String(p?.device?.volume_percent ?? volume);
-          }}
-        />
-      </div>
-      <div class="tabs">
+          ><Icon name="shuffle" size={16} />Вперемешку</button
+        >
         <button
+          disabled={busy || !p?.device || restricted || repeatModes.length < 2}
+          class:active={!!p && p.repeat_state !== "off"}
+          title={p?.repeat_state === "track"
+            ? "Повтор трека"
+            : p?.repeat_state === "context"
+              ? "Повтор списка"
+              : "Повтор выключен"}
+          onclick={() => command("repeat", { value: repeatNext })}
+        >
+          {#key p?.repeat_state}<Icon
+              name={p?.repeat_state === "track" ? "repeat1" : "repeat"}
+              size={16}
+            />{/key}
+          {p?.repeat_state === "track"
+            ? "Трек"
+            : p?.repeat_state === "context"
+              ? "Список"
+              : "Повтор"}</button
+        >
+        <div class="volume">
+          <button
+            title={volume ? "Выключить звук" : "Включить звук"}
+            disabled={busy || !p?.device?.supports_volume || restricted}
+            onclick={() =>
+              command("volume", { value: volume ? 0 : lastAudible })}
+            ><Icon name={shownVolume ? "volume" : "mute"} size={16} /></button
+          >
+          <input
+            aria-label="Громкость"
+            title={"Громкость " + shownVolume + "%"}
+            type="range"
+            min="0"
+            max="100"
+            value={shownVolume}
+            style:--progress={shownVolume + "%"}
+            disabled={busy || !p?.device?.supports_volume || restricted}
+            oninput={(e) => (volumeDraft = +e.currentTarget.value)}
+            onpointercancel={() => (volumeDraft = null)}
+            onblur={() => (volumeDraft = null)}
+            onchange={(e) => {
+              volumeDraft = null;
+              void command("volume", { value: +e.currentTarget.value });
+            }}
+          />
+          <span>{p?.device?.supports_volume ? shownVolume + "%" : "—"}</span>
+        </div>
+      </div>
+      <div
+        class="tabs"
+        class:library={tab === "playlists" || tab === "contents"}
+        class:config={tab === "settings"}
+      >
+        <button
+          aria-pressed={tab === "queue"}
           class:active={tab === "queue"}
           onclick={() => switchTab("queue")}
           ><Icon name="queue" size={16} /> Очередь</button
         ><button
-          class:active={tab === "playlists"}
+          aria-pressed={tab === "playlists" || tab === "contents"}
+          class:active={tab === "playlists" || tab === "contents"}
           onclick={() => switchTab("playlists")}
           ><Icon name="playlists" size={16} /> Плейлисты</button
         ><button
+          title="Настройки"
+          aria-pressed={tab === "settings"}
           class:active={tab === "settings"}
           onclick={() => switchTab("settings")}
           aria-label="Настройки"><Icon name="settings" size={17} /></button
         >
       </div>
-      <div class="content">
-        {#if tab === "queue"}<QueuePanel
-            {items}
-            playingUri={p?.item?.uri ?? ""}
-            {playNow}
-            loading={!!loading.queue}
-            {busy}
-            refresh={loadQueue}
-            add={async (uri) => {
-              if (!(await command("enqueue", { uri }))) throw new Error(error);
-              await loadQueue();
-            }}
-            {open}
-          />{:else if tab === "playlists"}<PlaylistPanel
-            items={playlists}
-            inspect={(id) => loadContents(id, false)}
-            busy={!!loading.playlists || busy}
-            {more}
-            load={loadPlaylists}
-            play={(uri) => command("playlist_play", { uri })}
-            {open}
-          />{:else if tab === "contents"}<QueuePanel
-            readonly
-            items={contentItems}
-            busy={!!loading.contents}
-            more={contentMore}
-            loadMore={() => loadContents()}
-            refresh={() => loadContents(selectedPlaylist, false)}
-            add={async () => {
-              throw new Error("Откройте вкладку Очередь");
-            }}
-            {open}
-          />{:else}<SettingsPanel
-            value={settings}
-            {actualEffect}
-            {save}
-            busy={saving || authBusy}
-            {disconnect}
-          />{/if}
-      </div>
+      {#key tab}<div class="content">
+          {#if tab === "queue"}<QueuePanel
+              {items}
+              bind:uri={queueDraft}
+              {demo}
+              failure={errors.queue}
+              blocked={restricted}
+              playingUri={p?.item?.uri ?? ""}
+              {playNow}
+              loading={!!loading.queue}
+              {busy}
+              refresh={loadQueue}
+              add={async (uri) => {
+                if (!(await command("enqueue", { uri })))
+                  throw new Error("enqueue");
+              }}
+              {open}
+            />{:else if tab === "playlists"}<PlaylistPanel
+              items={playlists}
+              bind:search
+              {demo}
+              blocked={restricted}
+              loading={!!loading.playlists}
+              failure={errors.playlists}
+              inspect={(id) => loadContents(id, false)}
+              busy={!!loading.playlists || busy}
+              {more}
+              load={loadPlaylists}
+              play={(uri) => command("playlist_play", { uri })}
+              {open}
+            />{:else if tab === "contents"}<QueuePanel
+              readonly
+              {demo}
+              {playNow}
+              blocked={restricted}
+              failure={errors.contents}
+              title={playlists.find((x) => x.id === selectedPlaylist)?.name ??
+                "Плейлист"}
+              back={() => switchTab("playlists")}
+              playingUri={p?.item?.uri ?? ""}
+              items={contentItems}
+              loading={!!loading.contents}
+              {busy}
+              more={contentMore}
+              loadMore={() => loadContents()}
+              refresh={() => loadContents(selectedPlaylist, false)}
+              add={async () => {
+                throw new Error("Откройте вкладку Очередь");
+              }}
+              {open}
+            />{:else}<SettingsPanel
+              value={settings}
+              {demo}
+              {actualEffect}
+              {save}
+              busy={saving || authBusy}
+              {disconnect}
+            />{/if}
+        </div>
+      {/key}
       <footer>
-        <span class:online={!!p?.device}
-          >{busy || loading.playback || commandCount
-            ? "Обновление…"
-            : demo
-              ? "Demo Mode · вымышленные данные"
-              : stale
-                ? "Нет связи · последние данные"
-                : (p?.device?.name ?? "Нет активного устройства")}</span
-        ><button
+        <span class:online={!!p?.device && !stale} title={p?.device?.name}
+          ><Icon name="device" size={14} />{demo
+            ? "Деморежим без звука"
+            : stale
+              ? "Нет связи со Spotify"
+              : restricted
+                ? "Управление недоступно"
+                : (p?.device?.name ??
+                  (loading.playback
+                    ? "Подключение…"
+                    : "Нет активного устройства"))}</span
+        >
+        {#if loading.playback || commandCount}<span
+            class="sync loading"
+            aria-label="Обновление"><Icon name="refresh" size={12} /></span
+          >{/if}
+        <button
           class="link"
           onclick={() =>
             open(p?.item?.album?.external_urls?.spotify ?? "spotify:")}
-          >{p?.item?.album ? "Альбом ↗" : "Открыть Spotify ↗"}</button
+          >{p?.item?.album?.external_urls?.spotify
+            ? "Альбом ↗"
+            : "Открыть Spotify ↗"}</button
         >
       </footer>{/if}
   {/if}
@@ -835,8 +1158,8 @@
     >
       <strong>Воспроизвести сейчас?</strong>
       <p>
-        Spotify запустит один трек. Текущий контекст и последующая очередь могут
-        измениться; их сохранение не гарантируется.
+        Spotify запустит «{pendingNow.name}». Это может изменить контекст
+        воспроизведения и очередь.
       </p>
       <div>
         <button onclick={() => (pendingNow = null)}>Отмена</button><button
@@ -844,24 +1167,31 @@
           onclick={async () => {
             const item = pendingNow;
             pendingNow = null;
-            localStorage.setItem("sway-play-now-explained", "true");
+            remember("sway-play-now-explained", "true");
             if (item) await startNow(item);
           }}>Воспроизвести</button
         >
       </div>
     </dialog>{/if}
-  <button
-    class="resize-grip"
-    title="Изменить размер"
-    aria-label="Изменить размер"
-    onpointerdown={(e) => {
-      if (e.button === 0 && isTauri()) {
-        e.preventDefault();
-        void getCurrentWindow().startResizeDragging("SouthEast");
-      }
-    }}
-    ><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"
-      ><path d="M3 10L10 3M7 10L10 7" fill="none" stroke="currentColor" /></svg
-    ></button
-  >
+  {#if isTauri()}<button
+      class="resize-grip"
+      title="Изменить размер"
+      aria-label="Изменить размер"
+      onpointerdown={(e) => {
+        if (e.button === 0 && isTauri()) {
+          e.preventDefault();
+          void attempt(() =>
+            getCurrentWindow().startResizeDragging("SouthEast"),
+          );
+        }
+      }}
+      ><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"
+        ><path
+          d="M3 10L10 3M7 10L10 7"
+          fill="none"
+          stroke="currentColor"
+        /></svg
+      ></button
+    >
+  {/if}
 </main>

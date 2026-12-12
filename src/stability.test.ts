@@ -114,7 +114,7 @@ it("rolls back a genuine command 403 without hiding it as a JSON error", async (
   await screen.findByText(demoPlayback.item!.name);
   await fireEvent.click(screen.getByRole("button", { name: "Пауза" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "command:pause: Restriction violated (HTTP 403)",
+    "Restriction violated (HTTP 403)",
   );
   expect(screen.getByRole("button", { name: "Пауза" })).toBeEnabled();
   expect(screen.getByRole("alert")).not.toHaveTextContent("JSON");
@@ -143,7 +143,7 @@ it("renders intent before ACK and does not convert a follow-up GET error into co
   await waitFor(() => expect(reads).toBe(2));
   expect(screen.getByRole("button", { name: "Воспроизвести" })).toBeEnabled();
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "playback: GET schema failed",
+    "GET schema failed",
   );
   expect(screen.getByRole("alert")).not.toHaveTextContent("command:pause");
   console.log(
@@ -384,7 +384,7 @@ it("offers cancellation while OAuth is pending", async () => {
   await fireEvent.input(await screen.findByLabelText("Client ID"), {
     target: { value: "a".repeat(32) },
   });
-  await fireEvent.click(screen.getByText("Подключить Spotify ↗"));
+  await fireEvent.click(screen.getByText("Подключить Spotify"));
   await fireEvent.click(await screen.findByText("Отменить вход"));
   await waitFor(() => expect(ipc.invoke).toHaveBeenCalledWith("cancel_login"));
 });
@@ -417,4 +417,128 @@ it("dismisses coalesced long compact toasts without removing playback controls",
   } finally {
     vi.useRealTimers();
   }
+});
+it("keeps a volume draft until commit even if a playback read finishes", async () => {
+  let reads = 0;
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "playback") {
+      const v = structuredClone(demoPlayback);
+      if (++reads > 1) v.device!.volume_percent = 23;
+      return v;
+    }
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  const slider = screen.getByRole("slider", { name: "Громкость" });
+  await fireEvent.input(slider, { target: { value: "82" } });
+  ipc.handlers.get("spotify-local-signal")!({ payload: null });
+  await waitFor(() => expect(reads).toBe(2), { timeout: 2500 });
+  expect(slider).toHaveValue("82");
+  await fireEvent.change(slider);
+  await waitFor(() =>
+    expect(ipc.invoke).toHaveBeenCalledWith("spotify", {
+      action: "volume",
+      arg: { value: 82 },
+    }),
+  );
+});
+
+it("resizes on login and immediately loads the first queue", async () => {
+  let loggedIn = false;
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (c === "get_settings" && !loggedIn)
+      return { ...settings, client_id: "" };
+    if (c === "login") {
+      loggedIn = true;
+      return;
+    }
+    return standard(c, a);
+  });
+  render(App);
+  const input = await screen.findByLabelText("Client ID");
+  await fireEvent.input(input, {
+    target: { value: "  " + "b".repeat(32) + "  " },
+  });
+  await fireEvent.click(screen.getByText("Подключить Spotify"));
+  await waitFor(() =>
+    expect(ipc.invoke).toHaveBeenCalledWith("spotify", { action: "queue" }),
+  );
+  expect(ipc.resize).toHaveBeenCalledTimes(2);
+  expect(ipc.invoke).toHaveBeenCalledWith("login", {
+    clientId: "b".repeat(32),
+  });
+});
+
+it("recovers an expired session without deleting its credential first", async () => {
+  let expired = true;
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "playback" && expired)
+      throw { kind: "auth", message: "Session expired" };
+    if (c === "login") {
+      expired = false;
+      return;
+    }
+    return standard(c, a);
+  });
+  render(App);
+  await fireEvent.click(await screen.findByText("Войти снова"));
+  await screen.findByText(demoPlayback.item!.name);
+  expect(ipc.invoke).not.toHaveBeenCalledWith("disconnect");
+  expect(screen.queryByText("Войти снова")).not.toBeInTheDocument();
+});
+
+it("keeps errors for another resource after a playlist read succeeds", async () => {
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "playback") throw { kind: "network", message: "offline" };
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText("offline");
+  await fireEvent.click(screen.getByText("Плейлисты"));
+  await screen.findByText("Плейлисты не найдены.");
+  expect(screen.getByRole("status")).toHaveTextContent("offline");
+});
+
+it("reports repeated user errors after manual dismissal", async () => {
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "enqueue")
+      throw { kind: "input", message: "Invalid URL" };
+    return standard(c, a);
+  });
+  render(App);
+  await screen.findByText(demoPlayback.item!.name);
+  await fireEvent.input(screen.getByLabelText("Ссылка на трек"), {
+    target: { value: "bad" },
+  });
+  for (let i = 0; i < 2; i++) {
+    await fireEvent.click(screen.getByTitle("Добавить в конец очереди"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Invalid URL");
+    await fireEvent.click(screen.getByLabelText("Закрыть уведомление"));
+  }
+});
+
+it("keeps playlist search and queue input across navigation in demo", async () => {
+  history.replaceState({}, "", "/?demo=1");
+  ipc.invoke.mockImplementation(async (c, a) => standard(c, a));
+  render(App);
+  await screen.findByText("Tidal Memory");
+  await fireEvent.input(screen.getByLabelText("Ссылка на трек"), {
+    target: { value: "link" },
+  });
+  await fireEvent.click(screen.getByText("Плейлисты"));
+  await fireEvent.input(screen.getByLabelText("Поиск плейлистов"), {
+    target: { value: "город" },
+  });
+  await fireEvent.click(screen.getByTitle("Содержимое плейлиста"));
+  await fireEvent.click(screen.getByLabelText("Назад к плейлистам"));
+  expect(screen.getByLabelText("Поиск плейлистов")).toHaveValue("город");
+  await fireEvent.click(screen.getByText("Очередь"));
+  const field = screen.getByLabelText("Ссылка на трек");
+  expect(field).toHaveValue("link");
+  await fireEvent.keyDown(field, { code: "Space" });
+  expect(screen.getByLabelText("Пауза")).toBeEnabled();
+  await fireEvent.keyDown(window, { code: "Space" });
+  expect(screen.getByLabelText("Воспроизвести")).toBeEnabled();
+  expect(ipc.invoke.mock.calls.some(([c]) => c === "spotify")).toBe(false);
 });

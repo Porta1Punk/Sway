@@ -1,6 +1,6 @@
 [package]
 name = "sway"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 [[bin]]
@@ -26,6 +26,7 @@ open = "5"
 window-vibrancy = "0.6"
 tempfile = "3"
 httpdate = "1"
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Media_Control", "Foundation", "Foundation_Collections"] }

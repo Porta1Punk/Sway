@@ -34,6 +34,11 @@ export function matches(
   if (action === "play_now")
     return p?.item?.uri === (arg as { uri?: string })?.uri;
   if (!p || !wanted) return p === wanted;
+  if (action === "next" || action === "previous")
+    return (
+      p.item?.uri !== wanted.item?.uri ||
+      p.progress_ms + 1500 < wanted.progress_ms
+    );
   if (action === "play" || action === "pause")
     return p.is_playing === wanted.is_playing;
   if (action === "seek")

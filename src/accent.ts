@@ -28,8 +28,12 @@ export async function coverAccent(url?: string): Promise<string> {
       n++;
     }
     if (!n) return fallback;
+    const mean = (r + g + b) / (3 * n);
+    // Keep dark artwork from making active controls look disabled.
     const color = [r / n, g / n, b / n]
-      .map((v) => Math.round(Math.max(120, Math.min(225, v * 0.65 + 80))))
+      .map((v) =>
+        Math.round(Math.max(156, Math.min(250, 199 + (v - mean) * 1.1))),
+      )
       .join(", ");
     if (cache.size >= 24) cache.delete(cache.keys().next().value!);
     cache.set(url, color);

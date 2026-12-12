@@ -291,7 +291,8 @@ impl Client {
         }
         state.access = t.access_token;
         state.token_version = state.token_version.wrapping_add(1);
-        state.expires = Instant::now() + Duration::from_secs(t.expires_in.saturating_sub(60));
+        state.expires = Instant::now()
+            + Duration::from_secs(t.expires_in.saturating_sub(60).min(u32::MAX as u64));
         Ok(())
     }
     #[cfg(test)]
@@ -404,7 +405,7 @@ impl Client {
                 rejected = Some(version);
                 continue;
             }
-            if status >= 400 {
+            if !(200..300).contains(&status) {
                 let mut e = map_error(status, false, 0);
                 e.message = format!("{} (HTTP {status})", e.message);
                 if let Some(ref msg) = diagnostic.spotify_message {
@@ -484,6 +485,13 @@ fn validate(path: &str, v: &Value) -> Result<(), ApiError> {
     let ok = if path.starts_with("/me/player?") {
         v.is_object()
             && v["is_playing"].is_boolean()
+            && (v["progress_ms"].is_null() || v["progress_ms"].is_u64())
+            && (v["device"].is_null()
+                || (v["device"]["name"].is_string()
+                    && (v["device"]["volume_percent"].is_null()
+                        || v["device"]["volume_percent"]
+                            .as_u64()
+                            .is_some_and(|n| n <= 100))))
             && (v["item"].is_null() || valid_item(&v["item"]))
     } else if path == "/me/player/queue" {
         v["queue"]
@@ -537,7 +545,16 @@ pub fn track_uri(input: &str) -> Result<String, ApiError> {
                 "Нужна ссылка open.spotify.com/track/…",
             ));
         }
-        u.path().strip_prefix("/track/").unwrap_or("").to_string()
+        let path = u.path().trim_end_matches('/');
+        let path = match path.strip_prefix("/intl-").and_then(|s| s.split_once('/')) {
+            Some((locale, rest))
+                if locale.len() == 2 && locale.bytes().all(|b| b.is_ascii_alphabetic()) =>
+            {
+                rest
+            }
+            _ => path.strip_prefix('/').unwrap_or(""),
+        };
+        path.strip_prefix("track/").unwrap_or("").to_string()
     };
     if id.len() != 22 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return Err(ApiError::new("input", "Некорректный ID трека"));
@@ -555,6 +572,11 @@ mod tests {
     }
     #[test]
     fn uri() {
+        assert_eq!(
+            track_uri("https://open.spotify.com/intl-ru/track/1234567890123456789012/?si=abc")
+                .unwrap(),
+            "spotify:track:1234567890123456789012"
+        );
         assert!(track_uri("spotify:track:1234567890123456789012").is_ok());
         assert!(track_uri("https://evil.com/track/1234567890123456789012").is_err());
         assert!(track_uri("spotify:album:123").is_err());

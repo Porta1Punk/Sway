@@ -26,6 +26,7 @@ export class Notices {
   }
   clear(key: string) {
     this.last.delete(key);
+    if (this.current?.key === key) this.dismiss();
   }
   dismiss() {
     clearTimeout(this.timer);

@@ -1,49 +1,67 @@
-﻿<script lang="ts">
+<script lang="ts">
   import Icon from "./Icon.svelte";
+  import Artwork from "./Artwork.svelte";
   import type { Playlist } from "./lib";
   export let items: Playlist[] = [];
   export let busy = false;
+  export let loading = false;
+  export let blocked = false;
+  export let demo = false;
+  export let failure = "";
+  export let search = "";
   export let more = false;
   export let load: () => void;
   export let play: (uri: string) => void;
   export let open: (s: string) => void;
   export let inspect: (id: string) => void = () => {};
-  let search = "";
 </script>
 
-<input
-  aria-label="Поиск плейлистов"
-  bind:value={search}
-  placeholder="Найти в загруженных плейлистах"
-/>
-<div class="list">
+<div class="search">
+  <Icon name="search" size={16} />
+  <input
+    type="text"
+    aria-label="Поиск плейлистов"
+    bind:value={search}
+    placeholder="Найти в загруженных плейлистах"
+  />
+  {#if search}<button aria-label="Очистить поиск" onclick={() => (search = "")}
+      ><Icon name="close" size={16} /></button
+    >{/if}
+</div>
+<div class="list" aria-busy={loading}>
   {#each items.filter((p) => p.name
       .toLowerCase()
-      .includes(search.toLowerCase())) as p}<div class="row">
-      {#if p.images?.[0]}<img src={p.images[0].url} alt="" />{/if}
-      <div>
-        <strong title={p.name}>{p.name}</strong><small>Контекст Spotify</small>
-      </div>
+      .includes(search.trim().toLowerCase())) as p}
+    <div class="row">
       <button
+        class="playlist"
         disabled={busy || !p.id}
         title="Содержимое плейлиста"
-        onclick={() => inspect(p.id!)}><Icon name="queue" size={16} /></button
-      ><button
-        disabled={busy}
+        onclick={() => inspect(p.id!)}
+      >
+        <Artwork src={p.images?.[0]?.url} />
+        <strong title={p.name}>{p.name}</strong><Icon name="queue" size={16} />
+      </button>
+      <button
+        class="row-play"
+        title="Включить плейлист"
+        disabled={busy || blocked}
         aria-label={"Включить " + p.name}
         onclick={() => play(p.uri)}><Icon name="play" size={17} /></button
-      ><button
-        aria-label="Открыть плейлист"
-        onclick={() => open(p.external_urls.spotify)}
-        ><Icon name="external" size={15} /></button
       >
-    </div>{:else}<p class="empty">
-      Плейлисты не найдены.
-    </p>{/each}{#if more}<button disabled={busy} onclick={load}
-      >Загрузить ещё</button
+      {#if !demo}<button
+          aria-label="Открыть плейлист"
+          title="Открыть в Spotify"
+          onclick={() => open(p.external_urls.spotify)}
+          ><Icon name="external" size={15} /></button
+        >{/if}
+    </div>
+  {:else}
+    <p class="empty">
+      {loading ? "Загружаем плейлисты…" : failure || "Плейлисты не найдены."}
+    </p>
+  {/each}
+  {#if more || failure}<button disabled={busy} onclick={load}
+      >{failure ? "Повторить" : "Загрузить ещё"}</button
     >{/if}
-  <p class="hint">
-    Содержимое чужих плейлистов может быть недоступно в Dev Mode. Открывайте его
-    в Spotify.
-  </p>
 </div>

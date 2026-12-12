@@ -1,74 +1,95 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import Artwork from "./Artwork.svelte";
   import { art, artist, time, type Playback } from "./lib";
   export let p: Playback | null = null;
   export let position = 0;
   export let busy = false;
   export let command: (s: string, a?: unknown) => void;
   export let open: (s: string) => void;
-  let seeking = false;
-  let draft = 0;
+  let draft: number | null = null;
+  let seekUri: string | undefined;
   $: denied = p?.actions?.disallows ?? {};
   $: unavailable = busy || !p?.device || p.device.is_restricted;
+  $: duration = p?.item?.duration_ms ?? 0;
+  $: if (p?.item?.uri !== seekUri || unavailable || denied.seeking)
+    draft = null;
+  $: shown = draft ?? position;
 </script>
 
 <div class="mini">
   <div class="art">
-    {#if p?.item && art(p.item)}<img
-        src={art(p.item)}
-        alt="Обложка"
-      />{:else}<span><Icon name="music" size={36} /></span>{/if}
+    <Artwork large src={p?.item ? art(p.item) : undefined} />
   </div>
   <div class="track">
-    <strong title={p?.item?.name}
-      >{p?.item?.name ?? "Тишина — тоже пауза"}</strong
-    ><small title={p?.item ? artist(p.item) : ""}
-      >{p?.item ? artist(p.item) : "Откройте Spotify и включите музыку"}</small
-    >
+    {#key p?.item?.uri}
+      <div class="metadata">
+        <strong title={p?.item?.name}
+          >{p?.item?.name ?? "Тишина — тоже пауза"}</strong
+        >
+        <small title={p?.item ? artist(p.item) : ""}
+          >{p?.item
+            ? artist(p.item)
+            : "Откройте Spotify и включите музыку"}</small
+        >
+      </div>
+    {/key}
     <div class="transport">
       <button
+        title="Предыдущий (Shift + ←)"
         aria-label="Предыдущий"
         disabled={unavailable || denied.skipping_prev}
         onclick={() => command("previous")}><Icon name="previous" /></button
-      ><button
+      >
+      <button
         class="play"
+        title="Воспроизведение / пауза (пробел)"
         aria-label={p?.is_playing ? "Пауза" : "Воспроизвести"}
         disabled={unavailable ||
           (p?.is_playing ? denied.pausing : denied.resuming)}
         onclick={() => command(p?.is_playing ? "pause" : "play")}
-        ><Icon name={p?.is_playing ? "pause" : "play"} size={22} /></button
-      ><button
+      >
+        {#key p?.is_playing}<Icon
+            name={p?.is_playing ? "pause" : "play"}
+            size={20}
+          />{/key}
+      </button>
+      <button
+        title="Следующий (Shift + →)"
         aria-label="Следующий"
         disabled={unavailable || denied.skipping_next}
         onclick={() => command("next")}><Icon name="next" /></button
-      ><button
+      >
+      <button
         class="source"
         onclick={() => open(p?.item?.external_urls?.spotify ?? "spotify:")}
-        >Spotify <Icon name="external" size={11} /></button
+        >Spotify <Icon name="external" size={12} /></button
       >
     </div>
     <input
-      style={`--progress:${(position / (p?.item?.duration_ms || 1)) * 100}%`}
+      style:--progress={Math.min(100, (shown / (duration || 1)) * 100) + "%"}
       class="seek"
       aria-label="Позиция"
+      aria-valuetext={time(shown) + " из " + time(duration)}
       type="range"
       min="0"
-      max={p?.item?.duration_ms || 1}
-      value={seeking ? draft : position}
-      disabled={unavailable || !p?.item || denied.seeking}
+      max={duration || 1}
+      value={shown}
+      disabled={unavailable || !duration || denied.seeking}
       oninput={(e) => {
-        seeking = true;
+        seekUri = p?.item?.uri;
         draft = +e.currentTarget.value;
       }}
+      onpointercancel={() => (draft = null)}
+      onblur={() => (draft = null)}
       onchange={() => {
-        command("seek", { value: Math.round(draft) });
-        seeking = false;
+        if (draft !== null && seekUri === p?.item?.uri)
+          command("seek", { value: Math.round(draft) });
+        draft = null;
       }}
     />
     <div class="times">
-      <span>{time(seeking ? draft : position)}</span><span
-        >{time(p?.item?.duration_ms ?? 0)}</span
-      >
+      <span>{time(shown)}</span><span>{time(duration)}</span>
     </div>
   </div>
 </div>

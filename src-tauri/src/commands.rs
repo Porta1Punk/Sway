@@ -42,7 +42,10 @@ pub fn build(
             "PUT",
             format!(
                 "/me/player/volume?volume_percent={}",
-                a["value"].as_u64().unwrap_or(0).min(100)
+                a["value"]
+                    .as_u64()
+                    .filter(|v| *v <= 100)
+                    .ok_or_else(|| ApiError::new("input", "Громкость должна быть от 0 до 100"))?
             ),
             None,
         ),
@@ -50,12 +53,14 @@ pub fn build(
             "PUT",
             format!(
                 "/me/player/shuffle?state={}",
-                a["value"].as_bool().unwrap_or(false)
+                a["value"]
+                    .as_bool()
+                    .ok_or_else(|| ApiError::new("input", "Некорректный режим перемешивания"))?
             ),
             None,
         ),
         "repeat" => {
-            let v = a["value"].as_str().unwrap_or("off");
+            let v = a["value"].as_str().unwrap_or_default();
             if !["off", "track", "context"].contains(&v) {
                 return Err(ApiError::new("input", "Некорректный repeat"));
             }
@@ -106,4 +111,12 @@ pub fn build(
         path,
         body,
     ))
+}
+
+#[test]
+fn malformed_controls_do_not_silently_change_playback() {
+    for action in ["volume", "shuffle", "repeat", "seek"] {
+        assert!(build(action, &Value::Null).is_err());
+    }
+    assert!(build("volume", &json!({"value":101})).is_err());
 }

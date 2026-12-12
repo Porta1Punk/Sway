@@ -232,15 +232,18 @@ async fn spotify(
     arg: Option<Value>,
 ) -> Result<Value, ApiError> {
     let a = arg.unwrap_or(Value::Null);
+    let session = state.client.session.lock().await;
+    let epoch = session.generation;
+    let id = lock_settings(&state)?.client_id;
+    drop(session);
+    if id.is_empty() {
+        return Err(ApiError::new("auth", "Подключите Spotify"));
+    }
     if action == "playlist_items" {
         let playlist_id = a["id"].as_str().unwrap_or("");
         if playlist_id.len() != 22 || !playlist_id.bytes().all(|c| c.is_ascii_alphanumeric()) {
             return Err(ApiError::new("input", "Некорректный playlist ID"));
         }
-        let session = state.client.session.lock().await;
-        let epoch = session.generation;
-        let id = lock_settings(&state)?.client_id;
-        drop(session);
         let offset = a["offset"].as_u64().unwrap_or(0);
         return state
             .client
@@ -255,13 +258,6 @@ async fn spotify(
             .await;
     }
     let (method, path, body) = commands::build(&action, &a)?;
-    let session = state.client.session.lock().await;
-    let epoch = session.generation;
-    let id = lock_settings(&state)?.client_id;
-    drop(session);
-    if id.is_empty() {
-        return Err(ApiError::new("auth", "Подключите Spotify"));
-    }
     state
         .client
         .request_named(epoch, &id, method, &path, body, &action)
@@ -286,8 +282,24 @@ fn get_diagnostics(state: State<Backend>) -> Vec<spotify_client::Diagnostic> {
 fn get_media_status(state: State<media_signal::Watcher>) -> String {
     state.status()
 }
+fn toggle_window(w: &tauri::WebviewWindow) {
+    if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) {
+        let _ = w.hide();
+    } else {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(tauri_plugin_window_state::StateFlags::POSITION)
@@ -301,7 +313,7 @@ fn main() {
             if w.current_monitor()?.is_none() {
                 w.center()?;
             }
-            if s.start_hidden {
+            if s.start_hidden && !s.client_id.is_empty() {
                 w.hide()?;
             }
             app.manage(Backend {
@@ -337,17 +349,24 @@ fn main() {
                 .icon(tauri::image::Image::new_owned(pixels, 32, 32))
                 .tooltip("Sway")
                 .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            toggle_window(&w);
+                        }
+                    }
+                })
                 .on_menu_event(|app, e| {
                     if let Some(w) = app.get_webview_window("main") {
                         match e.id.as_ref() {
-                            "show" => {
-                                if w.is_visible().unwrap_or(false) {
-                                    let _ = w.hide();
-                                } else {
-                                    let _ = w.show();
-                                    let _ = w.set_focus();
-                                }
-                            }
+                            "show" => toggle_window(&w),
                             "pin" => {
                                 let state = app.state::<Backend>();
                                 let result = update_settings(app, &state, |s| {

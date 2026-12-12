@@ -24,10 +24,28 @@ impl Default for Settings {
     }
 }
 pub fn load(app: &tauri::AppHandle) -> Settings {
-    path(app)
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|s| serde_json::from_slice(&s).ok())
-        .unwrap_or_default()
+    path(app).map(|p| load_path(&p)).unwrap_or_default()
+}
+fn load_path(p: &std::path::Path) -> Settings {
+    let Ok(bytes) = std::fs::read(p) else {
+        return Settings::default();
+    };
+    let mut s: Settings = serde_json::from_slice(&bytes)
+        .or_else(|_| {
+            let backup = std::fs::read(p.with_extension("json.bak")).unwrap_or_default();
+            serde_json::from_slice(&backup)
+        })
+        .unwrap_or_default();
+    if !(0.7..=1.0).contains(&s.opacity) {
+        s.opacity = Settings::default().opacity;
+    }
+    if !["acrylic", "mica", "plain"].contains(&s.effect.as_str()) {
+        s.effect = "plain".into();
+    }
+    if s.client_id.len() != 32 || !s.client_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        s.client_id.clear();
+    }
+    s
 }
 fn path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path()
@@ -40,6 +58,15 @@ pub fn save(app: &tauri::AppHandle, s: &Settings) -> Result<(), String> {
     save_path(&p, s)
 }
 fn save_path(p: &std::path::Path, s: &Settings) -> Result<(), String> {
+    write_atomic(p, s)?;
+    // A failed backup must never roll back an already committed login.
+    let backup = p.with_extension("json.bak");
+    if write_atomic(&backup, s).is_err() {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
+}
+fn write_atomic(p: &std::path::Path, s: &Settings) -> Result<(), String> {
     let parent = p.parent().ok_or("Нет каталога")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
@@ -99,6 +126,29 @@ pub fn commit<F: FnMut(bool) -> Result<(), String>, P: FnOnce(&Settings) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restores_latest_settings_after_corruption_but_respects_reset() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        let s = Settings {
+            pinned: true,
+            client_id: "a".repeat(32),
+            ..Default::default()
+        };
+        save_path(&p, &s).unwrap();
+        std::fs::write(&p, b"{").unwrap();
+        assert_eq!(load_path(&p).client_id, s.client_id);
+        save_path(&p, &Settings::default()).unwrap();
+        std::fs::write(&p, b"{").unwrap();
+        assert!(load_path(&p).client_id.is_empty());
+        std::fs::write(&p, br#"{"opacity":0,"client_id":"bad","effect":"bad"}"#).unwrap();
+        let restored = load_path(&p);
+        assert_eq!(restored.opacity, 0.88);
+        assert_eq!(restored.effect, "plain");
+        assert!(restored.client_id.is_empty());
+        std::fs::remove_file(&p).unwrap();
+        assert!(!load_path(&p).pinned);
+    }
     #[test]
     fn failed_save_restores_window_without_changing_confirmed_settings() {
         let mut old = Settings::default();
