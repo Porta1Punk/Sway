@@ -212,10 +212,12 @@ impl Client {
             .map(str::to_owned);
         let message = parsed["error"]["message"]
             .as_str()
+            .or_else(|| std::str::from_utf8(raw).ok().map(str::trim))
             .filter(|s| {
                 [
                     "Player command failed: No active device found",
                     "Player command failed: Restriction violated",
+                    "Spotify is unavailable in this country",
                     "Permissions missing",
                     "Insufficient client scope",
                     "Premium required",
@@ -408,8 +410,18 @@ impl Client {
             if !(200..300).contains(&status) {
                 let mut e = map_error(status, false, 0);
                 e.message = format!("{} (HTTP {status})", e.message);
-                if let Some(ref msg) = diagnostic.spotify_message {
-                    e.message = format!("{} · {msg}", e.message);
+                match (status, diagnostic.spotify_message.as_deref()) {
+                    (403, Some("Spotify is unavailable in this country")) => {
+                        e = ApiError::new("region","Spotify недоступен в текущей стране (HTTP 403). Проверьте регион аккаунта и подключения.");
+                    }
+                    (403, _) if path.starts_with("/me/playlists") => {
+                        e = ApiError::new("playlist_access","Spotify запретил чтение плейлистов (HTTP 403). Повторно войдите и разрешите доступ к плейлистам.");
+                    }
+                    (403, _) if path.starts_with("/playlists/") => {
+                        e = ApiError::new("playlist_items_access","Spotify ограничил доступ к трекам этого плейлиста (HTTP 403). Откройте его в Spotify.");
+                    }
+                    (_, Some(msg)) => e.message = format!("{} · {msg}", e.message),
+                    _ => {}
                 }
                 e.diagnostic = Some(Box::new(diagnostic));
                 return Err(e);

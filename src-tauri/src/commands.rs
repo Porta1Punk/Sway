@@ -21,10 +21,6 @@ pub fn build(
             None,
         ),
         "play" => ("PUT", "/me/player/play".into(), None),
-        "play_now" => {
-            let uri = spotify_client::track_uri(a["uri"].as_str().unwrap_or(""))?;
-            ("PUT", "/me/player/play".into(), Some(json!({"uris":[uri]})))
-        }
         "pause" => ("PUT", "/me/player/pause".into(), None),
         "next" => ("POST", "/me/player/next".into(), None),
         "previous" => ("POST", "/me/player/previous".into(), None),
@@ -79,11 +75,14 @@ pub fn build(
             if v.len() != 22 || !v.bytes().all(|c| c.is_ascii_alphanumeric()) {
                 return Err(ApiError::new("input", "Некорректный playlist URI"));
             }
-            (
-                "PUT",
-                "/me/player/play".into(),
-                Some(json!({"context_uri":uri})),
-            )
+            let mut body = json!({"context_uri":uri});
+            if let Some(offset) = a.get("position") {
+                let position = offset
+                    .as_u64()
+                    .ok_or_else(|| ApiError::new("input", "Некорректная позиция в плейлисте"))?;
+                body["offset"] = json!({"position":position});
+            }
+            ("PUT", "/me/player/play".into(), Some(body))
         }
         _ => return Err(ApiError::new("input", "Неизвестная команда")),
     };

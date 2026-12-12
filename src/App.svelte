@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { advanceQueue, type QueueState } from "./queue-navigation";
+  import { themeById } from "./themes";
   import Icon from "./Icon.svelte";
   import { coverAccent } from "./accent";
   import { Notices, type Notice } from "./notifications";
@@ -34,6 +36,8 @@
   let authExpired = false;
   let actualEffect = "plain";
   let accent = "190, 176, 236";
+  $: palette = themeById(settings.theme);
+  $: activeAccent = palette.id === "auto" ? accent : palette.accent;
   let coverUrl: string | undefined;
   let coverEpoch = 0;
   $: {
@@ -141,32 +145,93 @@
     lastPoll = 0,
     lastQueue = 0,
     retryAt = 0;
-  function modal(node: HTMLDialogElement) {
+  let navigation: AbortController | null = null;
+  let step = 0,
+    steps = 0;
+  let playlistProblem = "";
+  async function playQueueItem(item: Item) {
+    const index = items.indexOf(item);
+    if (index < 0 || navigation || busy || commandCount) return;
+    if (demo) {
+      await command("queue_jump", { index }, item);
+      return;
+    }
+    if (!p?.item || !p.device || p.actions?.disallows?.skipping_next) {
+      report(
+        "Откройте активное устройство Spotify с доступным переключением треков.",
+        "jump",
+      );
+      return;
+    }
+    const controller = new AbortController();
+    navigation = controller;
+    steps = index + 1;
+    step = 0;
+    const current = p.item.uri;
+    const device = p.device.id;
+    const arg = device ? { device_id: device } : undefined;
+    const upcoming = items.map((x) => x.uri);
+    const wasPaused = !p.is_playing;
+    expected = null;
+    tickets.invalidate("queue");
+    tickets.invalidate("playback");
+    loading = { ...loading, queue: false, playback: false };
+    commandCount++;
     try {
-      node.showModal();
-    } catch {
-      node.open = true;
+      const result = await commands.enqueue(() =>
+        advanceQueue(current, upcoming, index, {
+          signal: controller.signal,
+          read: () => invoke<QueueState | null>("spotify", { action: "queue" }),
+          next: () => invoke<void>("spotify", { action: "next", arg }),
+          wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+          progress: (n) => (step = n),
+        }),
+      );
+      if (controller.signal.aborted || !alive) return;
+      if (result.currently_playing && p) {
+        p = { ...p, item: result.currently_playing, progress_ms: 0 };
+        confirmed = p;
+        received = now = performance.now();
+        expected = {
+          action: "queue_jump",
+          arg: undefined,
+          wanted: p,
+          until: now + 3000,
+          issued: now,
+        };
+      }
+      items = result.queue;
+      lastQueue = performance.now();
+      clearError("queue");
+      if (wasPaused) {
+        const state = await invoke<Playback | null>("spotify", {
+          action: "playback",
+        });
+        if (
+          !controller.signal.aborted &&
+          state?.item?.uri === item.uri &&
+          !state.is_playing &&
+          state.device?.id === device &&
+          !state.actions?.disallows?.resuming
+        )
+          await invoke("spotify", { action: "play", arg });
+      }
+    } catch (e) {
+      if (!controller.signal.aborted && alive) report(e, "jump");
+    } finally {
+      commandCount--;
+      navigation = null;
+      if (alive) {
+        await poll();
+        if (
+          alive &&
+          tab === "queue" &&
+          expanded &&
+          (controller.signal.aborted || p?.item?.uri !== item.uri)
+        )
+          await loadQueue();
+      }
     }
-    node.querySelector<HTMLButtonElement>("button")?.focus();
-  }
-  let pendingNow: Item | null = null;
-  async function playNow(item: Item) {
-    if (
-      item.is_local ||
-      item.is_playable === false ||
-      !/^spotify:track:[A-Za-z0-9]{22}$/.test(item.uri)
-    ) {
-      report(new Error("Неподдерживаемый трек"), "play_now");
-      return;
-    }
-    if (!demo && preference("sway-play-now-explained") !== "true") {
-      pendingNow = item;
-      return;
-    }
-    await startNow(item);
-  }
-  async function startNow(item: Item) {
-    await command("play_now", { uri: item.uri }, item);
   }
   let items: Item[] = [],
     contentItems: Item[] = [],
@@ -187,7 +252,7 @@
     now,
   );
   $: cooldown = Math.max(0, Math.ceil((retryAt - now) / 1000));
-  $: busy = authBusy || cooldown > 0 || authExpired;
+  $: busy = !!navigation || authBusy || cooldown > 0 || authExpired;
   $: restricted = !!p?.device?.is_restricted;
   $: repeatModes = [
     "off",
@@ -215,7 +280,6 @@
       e.altKey ||
       !connected ||
       busy ||
-      pendingNow ||
       showDiagnostics ||
       (e.target instanceof HTMLElement &&
         e.target.closest(
@@ -266,6 +330,11 @@
       authExpired = true;
       return;
     }
+    if (
+      key === "playlists" &&
+      ["region", "playlist_access"].includes(err.kind ?? "")
+    )
+      return;
     if (key === "playback" && ["network", "timeout"].includes(err.kind ?? ""))
       persistent = { ...persistent, [key]: message };
     else {
@@ -296,6 +365,7 @@
     try {
       const value = await work();
       if (alive && current()) {
+        if (key === "playlists") playlistProblem = "";
         commit(value);
         clearError(key);
 
@@ -310,6 +380,8 @@
             received = now = performance.now();
           }
         }
+        if (key === "playlists")
+          playlistProblem = (e as { kind?: string })?.kind ?? "";
         report(e, key);
       } else if (
         alive &&
@@ -386,6 +458,7 @@
           const metric = metrics.at(-1);
           if (
             metric &&
+            metric.action === expected.action &&
             matches(value, expected.action, expected.arg, expected.wanted)
           )
             metric.confirm_ms = performance.now() - expected.issued;
@@ -414,7 +487,8 @@
       items = simulation.queue;
       return;
     }
-    if (!visible || performance.now() < retryAt || !connected) return;
+    if (navigation || !visible || performance.now() < retryAt || !connected)
+      return;
     lastQueue = performance.now();
     await read(
       "queue",
@@ -471,9 +545,10 @@
         if (page) {
           contentItems = [
             ...contentItems,
-            ...page.items
-              .map((x) => x.item ?? x.track)
-              .filter((x): x is Item => !!x),
+            ...page.items.flatMap((x, i) => {
+              const track = x.item ?? x.track;
+              return track ? [{ ...track, playlistPosition: offset + i }] : [];
+            }),
           ];
           contentOffset = offset + page.items.length;
           contentMore = !!page.next && page.items.length > 0;
@@ -560,9 +635,7 @@
       });
       clearError(`command:${action}`);
       if (
-        ["play_now", "enqueue", "next", "previous", "playlist_play"].includes(
-          action,
-        ) &&
+        ["enqueue", "next", "previous", "playlist_play"].includes(action) &&
         expanded &&
         tab === "queue"
       )
@@ -612,7 +685,7 @@
       saveCount--;
     }
   }
-  async function connect(id: string) {
+  async function connect(id: string, reopenPlaylists = false) {
     if (authBusy) return;
     if (!isTauri()) {
       report("Для входа откройте приложение Sway для Windows");
@@ -630,7 +703,8 @@
       if (connected) {
         await resize();
         await poll();
-        if (expanded && tab === "queue" && !stale && !loading.queue)
+        if (reopenPlaylists) await switchTab("playlists");
+        else if (expanded && tab === "queue" && !stale && !loading.queue)
           await loadQueue();
       }
     } catch (e) {
@@ -644,7 +718,7 @@
     tickets.reset();
     loading = {};
     stale = false;
-    pendingNow = null;
+    playlistProblem = "";
     expected = null;
     confirmed = p = null;
     lastAudible = 45;
@@ -699,7 +773,8 @@
     loading = { ...loading, contents: false };
     tab = t;
     if (t === "queue" && !loading.queue) await loadQueue();
-    if (t === "playlists" && !playlists.length) await loadPlaylists();
+    if (t === "playlists" && !playlists.length && !playlistProblem)
+      await loadPlaylists();
   }
   onMount(() => {
     alive = true;
@@ -865,6 +940,7 @@
     }, 500);
     return () => {
       alive = false;
+      navigation?.abort();
       tickets.reset();
       clearInterval(timer);
       clearTimeout(resizedTimer);
@@ -877,7 +953,7 @@
 
 <svelte:window onkeydown={shortcut} />
 <main
-  style={`--opacity:${settings.opacity};--accent:${accent};--cover-color:rgb(${accent})`}
+  style={`--opacity:${settings.opacity};--accent:${activeAccent};--cover-color:rgb(${activeAccent});--surface:${palette.surface};--muted:${palette.muted}`}
   class:plain={actualEffect === "plain"}
   class:preview={!isTauri()}
   class:compact={!expanded && connected}
@@ -925,7 +1001,19 @@
     </nav>
   </header>
   <div class="notice-lane" role="status" aria-live="polite">
-    {#if notice}<div class="toast" role="alert" title={notice.message}>
+    {#if navigation}<span class="reconnect"
+        >Переход по очереди · {step} из {steps}</span
+      ><button class="link" onclick={() => navigation?.abort()}
+        >Остановить</button
+      >
+    {:else if authBusy && connected && !authExpired}<span class="reconnect"
+        >Подключение Spotify…</span
+      ><button
+        class="link"
+        onclick={() => attempt(() => invoke("cancel_login"))}
+        >Отменить вход</button
+      >
+    {:else if notice}<div class="toast" role="alert" title={notice.message}>
         <span
           >{notice.message}{notice.count > 1 ? ` ×${notice.count}` : ""}</span
         ><button
@@ -1070,7 +1158,11 @@
               failure={errors.queue}
               blocked={restricted}
               playingUri={p?.item?.uri ?? ""}
-              {playNow}
+              playNow={playQueueItem}
+              skipBlocked={!demo &&
+                (!p?.device ||
+                  !!p.actions?.disallows?.skipping_next ||
+                  commandCount > 0)}
               loading={!!loading.queue}
               {busy}
               refresh={loadQueue}
@@ -1086,6 +1178,8 @@
               blocked={restricted}
               loading={!!loading.playlists}
               failure={errors.playlists}
+              problem={playlistProblem}
+              reconnect={() => connect(settings.client_id, true)}
               inspect={(id) => loadContents(id, false)}
               busy={!!loading.playlists || busy}
               {more}
@@ -1095,7 +1189,16 @@
             />{:else if tab === "contents"}<QueuePanel
               readonly
               {demo}
-              {playNow}
+              playNow={(item) =>
+                command(
+                  "playlist_play",
+                  {
+                    uri: "spotify:playlist:" + selectedPlaylist,
+                    position:
+                      item.playlistPosition ?? contentItems.indexOf(item),
+                  },
+                  item,
+                )}
               blocked={restricted}
               failure={errors.contents}
               title={playlists.find((x) => x.id === selectedPlaylist)?.name ??
@@ -1117,7 +1220,7 @@
               {demo}
               {actualEffect}
               {save}
-              busy={saving || authBusy}
+              busy={saving || authBusy || !!navigation}
               {disconnect}
             />{/if}
         </div>
@@ -1149,30 +1252,7 @@
         >
       </footer>{/if}
   {/if}
-  {#if pendingNow}<dialog
-      class="play-now-confirm"
-      use:modal
-      oncancel={() => (pendingNow = null)}
-      aria-modal="true"
-      aria-label="Воспроизвести сейчас"
-    >
-      <strong>Воспроизвести сейчас?</strong>
-      <p>
-        Spotify запустит «{pendingNow.name}». Это может изменить контекст
-        воспроизведения и очередь.
-      </p>
-      <div>
-        <button onclick={() => (pendingNow = null)}>Отмена</button><button
-          class="primary"
-          onclick={async () => {
-            const item = pendingNow;
-            pendingNow = null;
-            remember("sway-play-now-explained", "true");
-            if (item) await startNow(item);
-          }}>Воспроизвести</button
-        >
-      </div>
-    </dialog>{/if}
+
   {#if isTauri()}<button
       class="resize-grip"
       title="Изменить размер"

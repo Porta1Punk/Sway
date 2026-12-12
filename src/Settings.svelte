@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ThemePicker from "./ThemePicker.svelte";
   import type { Settings } from "./lib";
   export let value: Settings;
   export let save: (patch: Partial<Settings>) => void | Promise<void>;
@@ -31,16 +32,29 @@
       /></label
     >
   {/if}
-  <label
-    >Фон<select
-      value={draft.effect}
-      disabled={busy}
-      onchange={(e) => persist({ effect: e.currentTarget.value })}
-    >
-      <option value="acrylic">Acrylic</option><option value="mica">Mica</option
-      ><option value="plain">Обычный</option>
-    </select></label
-  >
+  <ThemePicker
+    value={draft.theme}
+    disabled={busy}
+    choose={(theme) => persist({ theme })}
+  />
+  <div class="theme-row">
+    <span>Эффект окна</span>
+    <div role="group" aria-label="Эффект окна" class="window-effects">
+      {#each ["acrylic", "mica", "plain"] as effect}
+        <button
+          disabled={busy}
+          aria-pressed={draft.effect === effect}
+          class:active={draft.effect === effect}
+          onclick={() => persist({ effect })}
+          >{effect === "acrylic"
+            ? "Acrylic"
+            : effect === "mica"
+              ? "Mica"
+              : "Без эффекта"}</button
+        >
+      {/each}
+    </div>
+  </div>
   <label
     >Непрозрачность <span>{Math.round(draft.opacity * 100)}%</span>
     <input

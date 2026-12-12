@@ -6,6 +6,7 @@
   export let busy = false;
   export let loading = false;
   export let blocked = false;
+  export let skipBlocked = false;
   export let demo = false;
   export let failure = "";
   export let title = "";
@@ -102,10 +103,16 @@
           aria-label={"Воспроизвести сейчас: " + item.name}
           title={blocked
             ? "Устройство не поддерживает управление"
-            : playable(item)
-              ? "Воспроизвести сейчас"
-              : "Этот трек недоступен"}
-          disabled={busy || blocked || !playable(item)}
+            : skipBlocked
+              ? "Переключение сейчас недоступно"
+              : playable(item)
+                ? readonly
+                  ? "Включить в плейлисте"
+                  : index === 0
+                    ? "Перейти к следующему треку"
+                    : "Перейти по очереди. Предыдущие треки будут пропущены"
+                : "Этот трек недоступен"}
+          disabled={busy || blocked || skipBlocked || !playable(item)}
           onclick={() => playNow?.(item)}><Icon name="play" size={16} /></button
         >{/if}
       {#if !demo}<button

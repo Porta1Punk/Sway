@@ -103,12 +103,18 @@ export class DemoPlayer {
     }
     if (action === "playlist_play") {
       this.context = demoContents(uri.split(":").at(-1)!);
-      this.queue = this.context.slice(1);
-      desired = this.context[0];
+      const start = (arg as { position?: number }).position ?? 0;
+      this.queue = this.context.slice(start + 1);
+      desired = this.context[start];
     }
-    if (action === "play_now" && desired) {
-      const index = this.queue.indexOf(desired);
-      if (index >= 0) this.queue = this.queue.filter((_, i) => i !== index);
+    if (action === "queue_jump" && desired) {
+      const index = (arg as { index: number }).index;
+      this.previous = [
+        ...this.previous,
+        ...(p.item ? [p.item] : []),
+        ...this.queue.slice(0, index),
+      ].slice(-50);
+      this.queue = this.queue.slice(index + 1);
     }
     if (action === "previous") {
       desired = this.previous.pop();
@@ -127,7 +133,7 @@ export class DemoPlayer {
       if (!desired) next.is_playing = false;
     }
     if (desired) {
-      if (p.item && action !== "previous")
+      if (p.item && action !== "previous" && action !== "queue_jump")
         this.previous = [...this.previous.slice(-49), p.item];
       next.item = desired;
       next.progress_ms = 0;

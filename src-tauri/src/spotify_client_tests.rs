@@ -40,29 +40,54 @@ async fn mutation_ack_latency_does_not_wait_for_response_body() {
     server.await.unwrap();
 }
 #[tokio::test]
-async fn play_now_uses_single_track_uri_and_rejects_unsupported_types() {
-    let uri = "spotify:track:1234567890123456789012";
-    let (method, path, body) =
-        crate::commands::build("play_now", &serde_json::json!({"uri":uri})).unwrap();
-    assert_eq!(method, reqwest::Method::PUT);
-    assert_eq!(path, "/me/player/play");
-    assert_eq!(body, Some(serde_json::json!({"uris":[uri]})));
-    let (url, log, server) = mock(vec![(204, "", "")]).await;
+async fn regional_playlist_denial_has_specific_recovery() {
+    let (url, _, server) = mock(vec![
+        (403, "", "Spotify is unavailable in this country"),
+        (
+            403,
+            "",
+            r#"{"error":{"message":"Spotify is unavailable in this country"}}"#,
+        ),
+    ])
+    .await;
     let c = authenticated(&url);
-    c.request_named(0, "fixture", method, &path, body, "play_now")
-        .await
-        .unwrap();
-    server.await.unwrap();
-    assert!(log.lock().unwrap()[0].contains("\"uris\""));
-    assert_eq!(c.diagnostics()[0].action, "play_now");
-    for uri in [
-        "spotify:episode:1234567890123456789012",
-        "spotify:local:artist:album:track",
-        "https://evil.test/track/1234567890123456789012",
-        "",
-    ] {
-        assert!(crate::commands::build("play_now", &serde_json::json!({"uri":uri})).is_err());
+    for _ in 0..2 {
+        let error = c
+            .request(
+                "fixture",
+                reqwest::Method::GET,
+                "/me/playlists?limit=20",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "region");
     }
+    server.await.unwrap();
+}
+#[test]
+fn playlist_offset_keeps_context_and_single_track_play_is_disabled() {
+    let uri = "spotify:playlist:1234567890123456789012";
+    let (_, path, body) = crate::commands::build(
+        "playlist_play",
+        &serde_json::json!({"uri":uri,"position":0}),
+    )
+    .unwrap();
+    assert_eq!(path, "/me/player/play");
+    assert_eq!(
+        body,
+        Some(serde_json::json!({"context_uri":uri,"offset":{"position":0}}))
+    );
+    assert!(crate::commands::build(
+        "playlist_play",
+        &serde_json::json!({"uri":uri,"position":-1})
+    )
+    .is_err());
+    assert!(crate::commands::build(
+        "play_now",
+        &serde_json::json!({"uri":"spotify:track:1234567890123456789012"})
+    )
+    .is_err());
 }
 #[tokio::test]
 async fn mutations_acknowledge_non_json_success_but_get_remains_strict() {
@@ -403,7 +428,7 @@ async fn forbidden_is_not_retried() {
         .await
         .unwrap_err()
         .kind,
-        "forbidden"
+        "playlist_items_access"
     );
     task.await.unwrap();
     assert_eq!(log.lock().unwrap().len(), 1);

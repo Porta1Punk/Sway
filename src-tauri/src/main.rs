@@ -44,6 +44,34 @@ fn effects(w: &tauri::WebviewWindow, e: &str) -> String {
         "plain".into()
     }
 }
+#[cfg(target_os = "windows")]
+fn set_taskbar_icon(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadIconW(instance: isize, name: *const u16) -> isize;
+        fn SendMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    const WM_SETICON: u32 = 0x80;
+    const ICON_BIG: usize = 1;
+    // Tauri embeds the ICO as resource 32512. LoadIconW returns a shared
+    // handle owned by the module for the lifetime of the application.
+    const APP_ICON: *const u16 = 32512usize as *const u16;
+    let hwnd = window.hwnd()?;
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module != 0 {
+            let icon = LoadIconW(module, APP_ICON);
+            if icon != 0 {
+                SendMessageW(hwnd.0 as isize, WM_SETICON, ICON_BIG, icon);
+            }
+        }
+    }
+    Ok(())
+}
 fn frameless(w: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     if let Ok(hwnd) = w.hwnd() {
@@ -268,7 +296,8 @@ fn open_link(url: String) -> Result<(), String> {
     let u = url::Url::parse(&url).map_err(|_| "Некорректная ссылка")?;
     if !(u.scheme() == "https"
         && [Some("open.spotify.com"), Some("developer.spotify.com")].contains(&u.host_str())
-        || url == "spotify:")
+        || url == "spotify:"
+        || url == "https://support.spotify.com/article/country-region-settings/")
     {
         return Err("Ссылка не разрешена".into());
     }
@@ -333,20 +362,15 @@ fn main() {
             )?;
             let exit = MenuItem::with_id(app, "exit", "Выход", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &pin, &exit])?;
-            let mut pixels = vec![0u8; 32 * 32 * 4];
-            for y in 0..32 {
-                for x in 0..32 {
-                    let i = (y * 32 + x) * 4;
-                    let lit = (x as f64 - 16.0 - (y as f64 / 5.0).sin() * 7.0).abs() < 3.0;
-                    pixels[i..i + 4].copy_from_slice(if lit {
-                        &[200, 215, 241, 255]
-                    } else {
-                        &[30, 34, 43, 255]
-                    });
-                }
-            }
+            let icon = app
+                .default_window_icon()
+                .ok_or("Нет иконки приложения")?
+                .clone();
+            w.set_icon(icon.clone())?;
+            #[cfg(target_os = "windows")]
+            set_taskbar_icon(&w)?;
             TrayIconBuilder::new()
-                .icon(tauri::image::Image::new_owned(pixels, 32, 32))
+                .icon(icon)
                 .tooltip("Sway")
                 .menu(&menu)
                 .show_menu_on_left_click(false)

@@ -1,5 +1,6 @@
 ﻿export interface Item {
   is_local?: boolean;
+  playlistPosition?: number;
   is_playable?: boolean;
   name: string;
   uri: string;
@@ -27,6 +28,7 @@ export interface Playback {
 }
 export interface Settings {
   revision?: number;
+  theme?: string;
   client_id: string;
   pinned: boolean;
   effect: string;

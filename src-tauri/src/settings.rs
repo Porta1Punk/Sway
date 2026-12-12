@@ -7,6 +7,7 @@ pub struct Settings {
     pub client_id: String,
     pub pinned: bool,
     pub effect: String,
+    pub theme: String,
     pub opacity: f64,
     pub start_hidden: bool,
     pub revision: u64,
@@ -17,6 +18,7 @@ impl Default for Settings {
             client_id: String::new(),
             pinned: false,
             effect: "acrylic".into(),
+            theme: "auto".into(),
             opacity: 0.88,
             start_hidden: false,
             revision: 0,
@@ -25,6 +27,21 @@ impl Default for Settings {
 }
 pub fn load(app: &tauri::AppHandle) -> Settings {
     path(app).map(|p| load_path(&p)).unwrap_or_default()
+}
+fn valid_theme(theme: &str) -> bool {
+    matches!(
+        theme,
+        "auto"
+            | "midnight"
+            | "ocean"
+            | "forest"
+            | "plum"
+            | "rose"
+            | "sunset"
+            | "coffee"
+            | "graphite"
+            | "ink"
+    )
 }
 fn load_path(p: &std::path::Path) -> Settings {
     let Ok(bytes) = std::fs::read(p) else {
@@ -36,6 +53,9 @@ fn load_path(p: &std::path::Path) -> Settings {
             serde_json::from_slice(&backup)
         })
         .unwrap_or_default();
+    if !valid_theme(&s.theme) {
+        s.theme = "auto".into();
+    }
     if !(0.7..=1.0).contains(&s.opacity) {
         s.opacity = Settings::default().opacity;
     }
@@ -81,11 +101,18 @@ fn write_atomic(p: &std::path::Path, s: &Settings) -> Result<(), String> {
 pub struct Patch {
     pub pinned: Option<bool>,
     pub effect: Option<String>,
+    pub theme: Option<String>,
     pub opacity: Option<f64>,
     pub start_hidden: Option<bool>,
 }
 pub fn patched(old: &Settings, p: Patch) -> Result<Settings, String> {
     let mut s = old.clone();
+    if let Some(theme) = p.theme {
+        if !valid_theme(&theme) {
+            return Err("Неизвестная тема".into());
+        }
+        s.theme = theme;
+    }
     if let Some(v) = p.pinned {
         s.pinned = v;
     }
@@ -126,6 +153,35 @@ pub fn commit<F: FnMut(bool) -> Result<(), String>, P: FnOnce(&Settings) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_settings_keep_their_effect_and_gain_album_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, br#"{"effect":"mica","opacity":0.95}"#).unwrap();
+        let old = load_path(&file);
+        assert_eq!(old.theme, "auto");
+        let selected = patched(
+            &old,
+            Patch {
+                theme: Some("forest".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        save_path(&file, &selected).unwrap();
+        let saved = load_path(&file);
+        assert_eq!(saved.theme, "forest");
+        assert_eq!(saved.effect, "mica");
+        assert_eq!(saved.opacity, 0.95);
+        assert!(patched(
+            &saved,
+            Patch {
+                theme: Some("bad".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
     #[test]
     fn restores_latest_settings_after_corruption_but_respects_reset() {
         let d = tempfile::tempdir().unwrap();

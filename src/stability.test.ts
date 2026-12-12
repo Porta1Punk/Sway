@@ -177,30 +177,70 @@ it("serializes frequent Pause/Play while preserving latest intent against stale 
   await tick();
   expect(screen.getByRole("button", { name: "Пауза" })).toBeEnabled();
 });
-it("asks once before queue Play Now and sends a single official play_now command", async () => {
-  const item = {
-    ...demoPlayback.item!,
-    uri: "spotify:track:1234567890123456789012",
-  };
-  ipc.invoke.mockImplementation(async (c, a) =>
-    a?.action === "queue" ? { queue: [item] } : standard(c, a),
-  );
-  render(App);
-  await screen.findByRole("button", {
-    name: "Воспроизвести сейчас: " + item.name,
+it("advances in the current queue and never replaces the context with a single track", async () => {
+  const entries = [
+    demoPlayback.item!,
+    ...["First", "Second", "Third"].map((name, i) => ({
+      ...demoPlayback.item!,
+      name,
+      uri: "spotify:track:" + String(i + 1).repeat(22),
+    })),
+  ];
+  let current = 0;
+  const actions: string[] = [];
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (c === "spotify") actions.push(a.action);
+    if (a?.action === "queue")
+      return {
+        currently_playing: entries[current],
+        queue: entries.slice(current + 1),
+      };
+    if (a?.action === "next") {
+      current++;
+      return null;
+    }
+    if (a?.action === "playback")
+      return { ...demoPlayback, item: entries[current] };
+    return standard(c, a);
   });
+  render(App);
   await fireEvent.click(
-    screen.getByRole("button", { name: "Воспроизвести сейчас: " + item.name }),
+    await screen.findByLabelText("Воспроизвести сейчас: Second"),
   );
-  expect(screen.getByRole("dialog")).toHaveTextContent("контекст");
-  await fireEvent.click(screen.getByRole("button", { name: "Воспроизвести" }));
+  await waitFor(
+    () =>
+      expect(document.querySelector(".metadata strong")).toHaveTextContent(
+        "Second",
+      ),
+    { timeout: 3000 },
+  );
+  expect(actions.filter((a) => a === "next")).toHaveLength(2);
+  expect(actions).not.toContain("play_now");
+  expect(actions).not.toContain("playlist_play");
+  expect(screen.getByText("Third")).toBeInTheDocument();
+});
+it("offers the regional help and sends a direct playlist context after region denial", async () => {
+  ipc.invoke.mockImplementation(async (c, a) => {
+    if (a?.action === "playlists")
+      throw { kind: "region", message: "Ошибка региона (HTTP 403)" };
+    return standard(c, a);
+  });
+  render(App);
+  await fireEvent.click(await screen.findByText("Плейлисты"));
+  await screen.findByText("Проверить регион");
+  const input = screen.getByLabelText("Ссылка на плейлист");
+  await fireEvent.input(input, {
+    target: {
+      value: "https://open.spotify.com/playlist/" + "b".repeat(22) + "?si=test",
+    },
+  });
+  await fireEvent.click(screen.getByTitle("Включить плейлист по ссылке"));
   await waitFor(() =>
     expect(ipc.invoke).toHaveBeenCalledWith("spotify", {
-      action: "play_now",
-      arg: { uri: item.uri },
+      action: "playlist_play",
+      arg: { uri: "spotify:playlist:" + "b".repeat(22) },
     }),
   );
-  expect(localStorage.getItem("sway-play-now-explained")).toBe("true");
 });
 it("returns failed volume changes to the confirmed value", async () => {
   ipc.invoke.mockImplementation(async (c, a) => {
@@ -319,6 +359,15 @@ it("paginates playlist contents by raw rows including unavailable items", async 
   await fireEvent.click(await screen.findByText("Загрузить ещё"));
   await screen.findByText("Second page");
   expect(offsets).toEqual([0, 2]);
+  await fireEvent.click(
+    screen.getByLabelText("Воспроизвести сейчас: Second page"),
+  );
+  await waitFor(() =>
+    expect(ipc.invoke).toHaveBeenCalledWith("spotify", {
+      action: "playlist_play",
+      arg: { uri: playlist.uri, position: 2 },
+    }),
+  );
   expect(screen.queryByText("Загрузить ещё")).not.toBeInTheDocument();
 });
 it("keeps Demo Mode isolated and pause functional", async () => {

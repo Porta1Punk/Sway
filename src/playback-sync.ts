@@ -31,8 +31,12 @@ export function matches(
   arg: unknown,
   wanted: Playback | null,
 ): boolean {
-  if (action === "play_now")
-    return p?.item?.uri === (arg as { uri?: string })?.uri;
+  if (action === "queue_jump") return p?.item?.uri === wanted?.item?.uri;
+  if (
+    action === "playlist_play" &&
+    (arg as { position?: number })?.position !== undefined
+  )
+    return p?.item?.uri === wanted?.item?.uri && !!p?.is_playing;
   if (!p || !wanted) return p === wanted;
   if (action === "next" || action === "previous")
     return (
