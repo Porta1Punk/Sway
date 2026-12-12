@@ -32,10 +32,10 @@
         class="link"
         onclick={() => open("https://developer.spotify.com/dashboard")}
         >Developer Dashboard <Icon name="external" size={12} /></button
-      > и выберите приложение или создайте новое.
+      > → Create app. Укажите название и описание.
     </li>
     <li>
-      В Settings включите Web API и сохраните Redirect URI
+      Скопируйте адрес в Redirect URIs и нажмите Save.
       <div class="redirect">
         <code>{redirect}</code><button
           aria-label="Скопировать Redirect URI"
@@ -49,7 +49,10 @@
       </div>
       {#if copyStatus}<small role="status">{copyStatus}</small>{/if}
     </li>
-    <li>Вставьте Client ID приложения. Client Secret не нужен.</li>
+    <li>
+      Вставьте сюда Client ID и нажмите «Подключить Spotify». Разрешите доступ
+      в браузере и включите музыку в Spotify.
+    </li>
   </ol>
   <form
     onsubmit={(e) => {
@@ -64,7 +67,7 @@
       oninput={(e) => (id = e.currentTarget.value.trim())}
       autocomplete="off"
       spellcheck="false"
-      placeholder="32 символа из Dashboard"
+      placeholder="32 символа со страницы приложения"
       required
       pattern={"[a-fA-F0-9]{32}"}
       disabled={busy}

@@ -33,3 +33,39 @@ secrets/
 *.pem
 *.key
 .sway-test-pid
+
+# Local project notes and QA reports
+/prompts/
+/VALIDATION.md
+/docs/PROJECT_AUDIT.md
+/docs/SPOTIFY_DIAGNOSIS.md
+/docs/internal/
+/.codex/
+/.claude/
+
+# Windows builds, local tooling and test output
+/.tools/
+/.npm/
+/.vs/
+/screenshots/
+/playwright/.cache/
+*.tsbuildinfo
+*.msix
+*.msixbundle
+*.dmp
+*.lnk
+*.user
+Desktop.ini
+
+# Local account data and signing keys
+.npmrc
+*.pfx
+*.p12
+*.key.pub
+*.jks
+*.sqlite*
+*.db
+*.db-*
+*.pid
+*.secret
+/.secrets/
